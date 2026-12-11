@@ -1,0 +1,48 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master, startup, 'stack/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: [self-hosted, Windows, X64, mr-boxington]
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - run: ./tools/test-calver.ps1
+      - run: mise exec -- cargo test --locked
+      - run: mise exec -- cargo build --release --locked
+      - name: Reject a missing MemFs backend
+        run: |
+          $missing = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).exe"
+          $report = & .\target\release\ramdisk.exe dependencies $missing 2>&1 | Out-String
+          if ($LASTEXITCODE -eq 0 -or $report -notmatch 'MemFs Extended' -or $report -notmatch 'WinFsp') {
+            throw "Unexpected dependency report: $report"
+          }
+          exit 0
+      - name: Compile the preview installer
+        run: |
+          $cli = & .\target\release\ramdisk.exe --version
+          if ($LASTEXITCODE -ne 0 -or $cli -cnotmatch '^ramdisk ([0-9]+\.[0-9]+\.[0-9]+)$') {
+            throw "Unexpected CLI version: $cli"
+          }
+          & ./tools/build-installer.ps1 -Version $Matches[1]

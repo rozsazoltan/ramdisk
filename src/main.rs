@@ -9,6 +9,8 @@ mod watchdog;
 mod user_temp;
 #[cfg(windows)]
 mod tasks;
+#[cfg(windows)]
+mod dependencies;
 
 #[cfg(windows)]
 fn main() {
@@ -24,6 +26,8 @@ fn run() -> windows::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "--version" => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
+        [cmd] if cmd == "dependencies" => dependencies::check(None)?,
+        [cmd, backend] if cmd == "dependencies" => dependencies::check(Some(&PathBuf::from(backend)))?,
         [cmd] if cmd == "install" => tasks::install(&PathBuf::from(r"D:\program\memefs\memefs-x64.exe"))?,
         [cmd, backend] if cmd == "install" => tasks::install(&PathBuf::from(backend))?,
         [cmd, sid] if cmd == "mount" => mount::run(sid)?,
@@ -43,7 +47,7 @@ fn run() -> windows::Result<()> {
 
 #[cfg(windows)]
 fn help() {
-    println!("ramdisk {}\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
+    println!("ramdisk {}\n  dependencies [memefs-exe]\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(not(windows))]

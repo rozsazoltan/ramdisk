@@ -26,7 +26,7 @@ To prepare the original dependency installers for an offline machine, run this
 on a machine with internet access:
 
 ```powershell
-.\tools\stage-dependencies.ps1 -Destination .\ramdisk-dependencies -WinFsp -MemFs
+.\tools\stage-dependencies.ps1 -Destination "$env:TEMP\ramdisk-dependencies" -WinFsp -MemFs
 ```
 
 Omit either switch if that dependency is not needed. The script downloads the
@@ -41,6 +41,19 @@ modify the current Windows installation.
   [WinFsp-MemFs-Extended installer](https://github.com/Ceiridge/WinFsp-MemFs-Extended/releases).
 - Rust stable with the Windows MSVC toolchain and Visual Studio C++ Build Tools.
 - Administrator access using the same account that will use TEMP.
+
+After building, check the installed WinFsp files and a local MemFs backend
+without running either one:
+
+```powershell
+.\target\release\ramdisk.exe dependencies
+.\target\release\ramdisk.exe dependencies "$env:ProgramFiles\memefs\memefs-x64.exe"
+```
+
+The check reports both dependencies and returns a nonzero exit code if either
+is missing or does not match the supported pins. This only checks files; it
+does not validate driver health, perform a mount, or change the current
+`install` command.
 
 ## Build
 

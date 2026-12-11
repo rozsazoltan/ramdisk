@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Preserve the original user `TEMP` and `TMP` registry values and restore them
+  on fallback or watchdog recovery without overwriting later user edits.
+
 ## [0.1.0]
 
 ### Added

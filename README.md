@@ -24,7 +24,9 @@ downloaded CLI, not an installed copy under `%ProgramFiles%\RAMDisk`.
 
 ## Requirements
 
-- Windows 10/11 x64, WinFsp Core, trusted `memefs-x64.exe` from WinFsp-MemFs-Extended.
+- Windows 10/11 x64, [WinFsp Core](https://github.com/winfsp/winfsp/releases)
+  and a trusted `memefs-x64.exe` from the
+  [WinFsp-MemFs-Extended installer](https://github.com/Ceiridge/WinFsp-MemFs-Extended/releases).
 - Rust stable with the Windows MSVC toolchain and Visual Studio C++ Build Tools.
 - Administrator access using the same account that will use TEMP.
 
@@ -44,7 +46,12 @@ Close every application using the RAM disk; unmounting destroys all its contents
 .\target\release\ramdisk.exe uninstall
 ```
 
-This removes the old `RAMDisk` and `RAMDisk-Watchdog` tasks and restores the current user's SSD TEMP. If an old memefs process remains, stop that specific instance manually before installing. Do not remove an unrelated R: drive. Verify R: is absent and TEMP is restored.
+This removes the old `RAMDisk` and `RAMDisk-Watchdog` tasks. If the previous
+version left `TEMP` or `TMP` pointing at `R:\Temp` without a saved original,
+restore the affected user variables manually before installing. RAMDisk cannot
+recover settings that an older version never saved. If an old memefs process
+remains, stop that specific instance manually. Do not remove an unrelated R:
+drive. Verify R: is absent and the user TEMP settings are correct.
 
 ## Install
 
@@ -52,10 +59,12 @@ This removes the old `RAMDisk` and `RAMDisk-Watchdog` tasks and restores the cur
 .\target\release\ramdisk.exe install
 ```
 
-The default backend path is `D:\program\memefs\memefs-x64.exe`. To override it:
+The built-in backend path is `D:\program\memefs\memefs-x64.exe`. Pass the actual
+backend path instead. The upstream v3.5 installer defaults to
+`%ProgramFiles%\memefs\memefs-x64.exe`:
 
 ```powershell
-.\target\release\ramdisk.exe install 'D:\other\memefs-x64.exe'
+.\target\release\ramdisk.exe install "$env:ProgramFiles\memefs\memefs-x64.exe"
 ```
 
 Installation copies the controller and existing backend into `%ProgramFiles%\RAMDisk`, restricts directory permissions, then registers and starts both tasks. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable. Do not provide an untrusted executable. Existing install directories and tasks are rejected rather than overwritten.
@@ -73,7 +82,18 @@ The controller mounts global `R:` with an 8 GiB configured limit and creates `R:
 .\target\release\ramdisk.exe uninstall
 ```
 
-Install/start/stop/uninstall require elevation. `stop` unmounts and destroys RAM disk contents; the watchdog remains active to restore SSD TEMP and show a native Windows popup. `restore` is an emergency manual registry reset; stop the watchdog first or it may switch back to RAM. `uninstall` removes tasks and restores SSD TEMP; installed binaries remain for manual removal after processes exit. Reinstall requires manually removing the previous protected installation directory.
+Install/start/stop/uninstall require elevation. Use the same Windows account
+for install and uninstall; the saved settings belong to that account.
+
+`stop` unmounts and destroys RAM disk contents. The watchdog remains active to
+restore the previous user `TEMP` and `TMP` values and show a native popup.
+RAMDisk restores the registry type and contents, or removes a value that was
+originally absent. It leaves values alone if the user has since changed them.
+
+Stop the watchdog before running `restore` manually. `uninstall` removes the
+tasks and restores the saved settings. Installed binaries remain for manual
+removal after processes exit. Reinstall requires manually removing the previous
+protected installation directory.
 
 ## Verification
 
@@ -86,7 +106,30 @@ Get-ScheduledTask -TaskName 'RAMDisk*' | Select-Object TaskName, State
 Get-Content "$env:LOCALAPPDATA\RAMDisk\watchdog.log" -Tail 30
 ```
 
-Test fallback only after closing RAM disk users. Stop the mount task, confirm SSD TEMP and popup, then start the mount task and check recovery. Test again after reboot. Test OpenCode separately with RAM and SSD TEMP; an NSIS filesystem compatibility problem may remain even with correct permissions.
+Verify fallback in a disposable Windows VM with no applications using the RAM
+disk. Before installation, record both user values and their registry types:
+
+```powershell
+reg.exe query HKCU\Environment /v TEMP
+reg.exe query HKCU\Environment /v TMP
+```
+
+1. Use distinct disk paths for `TEMP` and `TMP`, including one `REG_EXPAND_SZ`
+   value. Confirm that the watchdog switches both to `R:\Temp` after mounting.
+2. Stop the mount task. Check the fallback notification and verify that both
+   original values and types return. Launch a new terminal from Explorer and
+   check its inherited values. A terminal opened before fallback may keep its
+   old values.
+3. Restart the mount, confirm recovery, then stop the watchdog while RAM TEMP
+   is active. Stop the mount and restart the watchdog. Verify that the original
+   values return without rebooting.
+4. Repeat with one value initially absent and verify that fallback and
+   uninstall restore its absence. While RAM TEMP is active, change one user
+   value to another disk path and verify that fallback leaves that edit alone.
+   Test again after reboot.
+
+Test OpenCode separately with RAM and disk-based TEMP. An NSIS compatibility
+problem may remain even with correct permissions.
 
 ## Known limitations
 

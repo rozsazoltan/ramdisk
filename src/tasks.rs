@@ -35,11 +35,9 @@ pub fn install(backend: &Path) -> Result<()> {
     win::require_user()?;
     let sid = win::user_sid()?;
     if !backend.is_file() { return Err(format!("memefs not found: {}", backend.display()).into()); }
-    // Restore the persistent TEMP values before stopping a previous watchdog.
     // Refuse to replace an active mount: its volatile data may still be needed.
-    if Path::new(win::ROOT).try_exists()? { return Err("R: is already mounted. Close apps, restore SSD TEMP and stop previous tasks first.".into()); }
+    if Path::new(win::ROOT).try_exists()? { return Err("R: is already mounted. Stop previous tasks first.".into()); }
     if exists(MOUNT_TASK)? || exists(WATCH_TASK)? { return Err("Old RAMDisk tasks exist. Remove them with ramdisk uninstall before installing.".into()); }
-    watchdog::restore()?;
     let dir = install_dir()?;
     if dir.exists() { return Err(format!("Installation directory already exists: {}. Inspect and remove it manually before reinstalling.", dir.display()).into()); }
     fs::create_dir(&dir)?;
@@ -94,7 +92,7 @@ pub fn uninstall() -> Result<()> {
     let until = Instant::now() + Duration::from_secs(10);
     while Path::new(win::ROOT).try_exists()? && Instant::now() < until { thread::sleep(Duration::from_millis(250)); }
     if Path::new(win::ROOT).try_exists()? { eprintln!("R: still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive."); }
-    println!("Tasks removed; SSD TEMP restored. Installed files, if present, remain in {}", install_dir()?.display());
+    println!("Tasks removed; original Windows TEMP/TMP settings restored where unchanged. Installed files, if present, remain in {}", install_dir()?.display());
     Ok(())
 }
 pub fn status() -> Result<()> {

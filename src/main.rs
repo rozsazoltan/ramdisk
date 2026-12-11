@@ -6,6 +6,8 @@ mod mount;
 #[cfg(windows)]
 mod watchdog;
 #[cfg(windows)]
+mod user_temp;
+#[cfg(windows)]
 mod tasks;
 
 #[cfg(windows)]

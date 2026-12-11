@@ -15,14 +15,19 @@ fn log(message: &str) {
         Ok(())
     })();
 }
-fn set_temp(path: &Path) -> Result<()> {
-    for key in ["TEMP", "TMP"] {
-        win::checked(win::system_tool("reg.exe")?.args(["add", r"HKCU\Environment", "/v", key, "/t", "REG_SZ", "/d"]).arg(path).arg("/f"))?;
-    }
+fn set_ram_temp() -> Result<()> {
+    let result = crate::user_temp::set_ram();
     win::broadcast_environment();
+    result?;
     Ok(())
 }
-pub fn restore() -> Result<()> { win::require_user()?; set_temp(&ssd_temp()?) }
+fn restore_original() -> Result<bool> {
+    win::require_user()?;
+    let result = crate::user_temp::restore();
+    win::broadcast_environment();
+    Ok(result?)
+}
+pub fn restore() -> Result<()> { restore_original().map(|_| ()) }
 
 // Probe in an isolated child so a stalled file system cannot block the watchdog.
 pub fn probe() -> Result<()> {
@@ -61,31 +66,49 @@ fn healthy() -> bool {
 pub fn run() -> Result<()> {
     win::require_user()?;
     win::detach_console();
-    let ssd = ssd_temp()?;
-    // Keep this process independent of its inherited TEMP values.
-    env::set_var("TEMP", &ssd); env::set_var("TMP", &ssd);
-    let result = monitor(&ssd);
+    let restored = restore_original();
+    match &restored {
+        Ok(true) => log("Startup: original Windows TEMP/TMP settings restored where unchanged"),
+        Ok(false) => log("Startup: no TEMP/TMP snapshot to restore"),
+        Err(error) => log(&format!("Startup restore failed: {error}")),
+    }
+    let result = match restored {
+        Ok(_) => {
+            let ssd = ssd_temp()?;
+            // Keep this process independent of its inherited TEMP values.
+            env::set_var("TEMP", &ssd);
+            env::set_var("TMP", &ssd);
+            monitor()
+        }
+        Err(error) => Err(error),
+    };
     if let Err(ref error) = result {
         log(&format!("Watchdog error: {error}"));
-        if let Err(fallback) = set_temp(&ssd) { log(&format!("Fallback failed: {fallback}")); }
+        let fallback = restore_original();
+        if let Err(fallback_error) = &fallback {
+            log(&format!("Fallback failed: {fallback_error}"));
+        }
         // Synchronous grace period allows the notification thread to open its window.
-        win::popup(format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}"));
+        let outcome = match fallback {
+            Ok(true) => "Original Windows TEMP/TMP settings restored where values still contained R:\\Temp.",
+            Ok(false) => "No saved TEMP/TMP settings were available; check whether values still point to R:\\Temp.",
+            Err(_) => "Fallback restore failed; TEMP/TMP may still point to R:\\Temp. Check settings manually.",
+        };
+        win::popup(format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}\nRestart affected apps to inherit current settings."));
         thread::sleep(Duration::from_secs(10));
     }
     result
 }
-fn monitor(ssd: &Path) -> Result<()> {
+fn monitor() -> Result<()> {
     let started = Instant::now();
     let mut ram = false;
     let mut notified = false;
     let mut good = 0u32;
-    set_temp(ssd)?;
-    log("Startup: SSD TEMP");
     loop {
         if healthy() {
             good = good.saturating_add(1);
             if !ram && good >= 2 {
-                set_temp(Path::new(win::TEMP))?;
+                set_ram_temp()?;
                 ram = true; notified = false;
                 log("RAM disk ready: R:\\Temp");
             }
@@ -93,14 +116,14 @@ fn monitor(ssd: &Path) -> Result<()> {
             good = 0;
             let was_ram = ram;
             if ram {
-                set_temp(ssd)?;
+                restore_original()?;
                 ram = false;
-                log("Fallback: RAM disk unavailable; SSD TEMP restored");
+                log("Fallback: original Windows TEMP/TMP settings restored");
             }
             if !notified && (was_ram || started.elapsed() >= Duration::from_secs(30)) {
                 notified = true;
                 log("Fallback notification");
-                win::popup(format!("RAM disk unavailable. TEMP and TMP switched to SSD.\n\n{}\n\nRestart apps using the old TEMP path.", ssd.display()));
+                win::popup(format!("RAM disk unavailable. Original Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings."));
             }
         }
         thread::sleep(Duration::from_secs(3));

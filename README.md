@@ -8,19 +8,19 @@ tests. Do not rely on this preview for important workloads.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).
 
-## GitHub releases (planned)
+## Windows installer and updates (planned)
 
-The binary manager is [marcosnils/bin](https://github.com/marcosnils/bin).
-Once a Windows `ramdisk.exe` is published as a GitHub release asset, the planned
-commands are:
+RAMDisk will ship a Windows installer through GitHub Releases. The installer
+will let users choose the application folder and select WinFsp and MemFs
+Extended independently. It will reuse compatible components already installed
+and offer the pinned payload only where needed. Dependency versions change only
+with a RAMDisk release. The WinFsp driver requires administrator approval.
 
-```powershell
-bin install github.com/rozsazoltan/ramdisk
-bin update ramdisk.exe
-```
-
-These commands have not been tested against a RAMDisk release. They target the
-downloaded CLI, not an installed copy under `%ProgramFiles%\RAMDisk`.
+RAMDisk will check for its own updates, verify the release before applying it,
+and keep the previous version recoverable if the update fails. Updates must
+preserve the chosen application folder, settings, and original TEMP/TMP backup.
+The installer and self-update are not yet available; the instructions below
+apply to the current source build.
 
 ## Requirements
 

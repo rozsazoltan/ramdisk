@@ -22,6 +22,18 @@ preserve the chosen application folder, settings, and original TEMP/TMP backup.
 The installer and self-update are not yet available; the instructions below
 apply to the current source build.
 
+To prepare the original dependency installers for an offline machine, run this
+on a machine with internet access:
+
+```powershell
+.\tools\stage-dependencies.ps1 -Destination .\ramdisk-dependencies -WinFsp -MemFs
+```
+
+Omit either switch if that dependency is not needed. The script downloads the
+pinned WinFsp `v2.2` and MemFs Extended `v3.5` payloads, checks SHA-256, and
+writes only to a new output directory. It does not execute installers or
+modify the current Windows installation.
+
 ## Requirements
 
 - Windows 10/11 x64, [WinFsp Core](https://github.com/winfsp/winfsp/releases)

@@ -31,18 +31,48 @@ jobs:
       - run: ./tools/test-calver.ps1
       - run: mise exec -- cargo test --locked
       - run: mise exec -- cargo build --release --locked
-      - name: Reject a missing MemFs backend
+      - name: Verify the CLI and reject invalid MemFs backends
         run: |
-          $missing = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).exe"
-          $report = & .\target\release\ramdisk.exe dependencies $missing 2>&1 | Out-String
-          if ($LASTEXITCODE -eq 0 -or $report -notmatch 'MemFs Extended' -or $report -notmatch 'WinFsp') {
-            throw "Unexpected dependency report: $report"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cli = '.\target\release\ramdisk.exe'
+          $help = & $cli --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch '(?m)^\s+dependencies \[memefs-exe\]\s*$') {
+            throw "The dependency command is missing from CLI help: $help"
+          }
+          $backend = Join-Path $env:RUNNER_TEMP "$([guid]::NewGuid()).exe"
+          try {
+            $report = & $cli dependencies $backend 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 1 -or $report -notmatch '(?m)^MemFs Extended .+: MISMATCH or missing ' -or
+                $report -notmatch [regex]::Escape($backend) -or $report -notmatch '(?m)^WinFsp x64 .+:') {
+              throw "Unexpected missing-backend result: $report"
+            }
+            [IO.File]::WriteAllText($backend, 'not a MemFs binary')
+            $report = & $cli dependencies $backend 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 1 -or $report -notmatch '(?m)^MemFs Extended .+: MISMATCH or missing \(SHA-256 [0-9a-f]{64}; expected [0-9a-f]{64}\)' -or
+                $report -notmatch '(?m)^WinFsp x64 .+:') {
+              throw "Unexpected mismatched-backend result: $report"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $backend) { Remove-Item -LiteralPath $backend }
           }
           exit 0
-      - name: Compile the preview installer
+      - name: Build and verify the preview installer
         run: |
+          $manifest = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($manifest -cnotmatch '(?m)^version = "(?<version>[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*))"\r?$') {
+            throw 'Cargo.toml does not declare a canonical CalVer version.'
+          }
+          $version = $Matches.version
+          ./tools/calver.ps1 -Mode ValidateTag -Tag "v$version"
           $cli = & .\target\release\ramdisk.exe --version
-          if ($LASTEXITCODE -ne 0 -or $cli -cnotmatch '^ramdisk ([0-9]+\.[0-9]+\.[0-9]+)$') {
+          if ($LASTEXITCODE -ne 0 -or $cli -cne "ramdisk $version") {
             throw "Unexpected CLI version: $cli"
           }
-          & ./tools/build-installer.ps1 -Version $Matches[1]
+          & ./tools/build-installer.ps1 -Version $version
+          $setup = Get-Item -LiteralPath 'dist/ramdisk-windows-x64-setup.exe'
+          $info = $setup.VersionInfo
+          $fileVersion = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+          if ($info.ProductVersion.Trim() -cne $version -or $fileVersion -cne "$version.0" -or
+              $info.FileDescription.Trim() -cne 'RAMDisk Setup') {
+            throw "Unexpected installer metadata: $($info.ProductVersion), $fileVersion, $($info.FileDescription)"
+          }

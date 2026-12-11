@@ -3,12 +3,24 @@
 Experimental Windows CLI application written in Rust. No PowerShell scripts or third-party Rust dependencies. Uses Windows Task Scheduler, registry tools, Win32 APIs and the existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver or a GUI.
 
 This branch is a development preview. There is no published `ramdisk.exe` yet.
-GitHub release installation and updates via `marcoslin/bin` are planned, but the
-tool's repository and commands must be confirmed before publishing instructions.
 Mounting, crash recovery, and TEMP switching still need Windows integration
 tests. Do not rely on this preview for important workloads.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).
+
+## GitHub releases (planned)
+
+The binary manager is [marcosnils/bin](https://github.com/marcosnils/bin).
+Once a Windows `ramdisk.exe` is published as a GitHub release asset, the planned
+commands are:
+
+```powershell
+bin install github.com/rozsazoltan/ramdisk
+bin update ramdisk.exe
+```
+
+These commands have not been tested against a RAMDisk release. They target the
+downloaded CLI, not an installed copy under `%ProgramFiles%\RAMDisk`.
 
 ## Requirements
 

@@ -2,7 +2,7 @@ name: Windows
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, startup, 'stack/**']
   push:
     branches: [master]
 

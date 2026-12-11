@@ -1,4 +1,4 @@
-# RAMDisk 0.1.0
+# RAMDisk
 
 Experimental Windows CLI application written in Rust. No PowerShell scripts or third-party Rust dependencies. Uses Windows Task Scheduler, registry tools, Win32 APIs and the existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver or a GUI.
 
@@ -30,7 +30,7 @@ on a machine with internet access:
 ```
 
 Omit either switch if that dependency is not needed. The script downloads the
-pinned WinFsp `v2.2` and MemFs Extended `v3.5` payloads, checks SHA-256, and
+pinned WinFsp and MemFs Extended payloads, checks SHA-256, and
 writes only to a new output directory. It does not execute installers or
 modify the current Windows installation.
 
@@ -85,7 +85,7 @@ drive. Verify R: is absent and the user TEMP settings are correct.
 ```
 
 The built-in backend path is `D:\program\memefs\memefs-x64.exe`. Pass the actual
-backend path instead. The upstream v3.5 installer defaults to
+backend path instead. The upstream installer defaults to
 `%ProgramFiles%\memefs\memefs-x64.exe`:
 
 ```powershell

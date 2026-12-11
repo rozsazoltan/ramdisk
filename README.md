@@ -10,17 +10,17 @@ Licensed under [AGPL-3.0-or-later](LICENSE).
 
 ## Windows installer and updates (planned)
 
-RAMDisk will ship a Windows installer through GitHub Releases. The installer
-will let users choose the application folder and select WinFsp and MemFs
-Extended independently. It will reuse compatible components already installed
-and offer the pinned payload only where needed. Dependency versions change only
+The [Windows preview installer](installer/README.md) packages the CLI for the
+current user and lets them choose the application folder. It does not install
+WinFsp, MemFs Extended, or the background tasks. Selecting and installing
+dependency payloads inside setup is planned. Dependency versions change only
 with a RAMDisk release. The WinFsp driver requires administrator approval.
 
 RAMDisk will check for its own updates, verify the release before applying it,
 and keep the previous version recoverable if the update fails. Updates must
 preserve the chosen application folder, settings, and original TEMP/TMP backup.
-The installer and self-update are not yet available; the instructions below
-apply to the current source build.
+Self-update is not yet available. The instructions below apply to the current
+source build and manual background task setup.
 
 To prepare the original dependency installers for an offline machine, run this
 on a machine with internet access:

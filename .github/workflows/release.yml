@@ -1,0 +1,100 @@
+name: Release Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      retry_tag:
+        description: Existing CalVer tag to publish if an earlier upload failed
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: calver-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: [self-hosted, Windows, X64, mr-boxington]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Select CalVer
+        id: calver
+        env:
+          RETRY_TAG: ${{ inputs.retry_tag }}
+        run: |
+          if ($env:RETRY_TAG) {
+            if ($env:RETRY_TAG -cnotmatch '^v[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)$') {
+              throw 'Retry requires a canonical CalVer tag.'
+            }
+            $commit = git rev-list -n 1 "refs/tags/$env:RETRY_TAG"
+            if ($LASTEXITCODE -ne 0 -or -not $commit) { throw 'Retry tag was not found.' }
+            git merge-base --is-ancestor $commit HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Retry tag is not on the default branch.' }
+            git switch --detach $commit
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot check out the retry tag.' }
+            $version = & ./tools/calver.ps1 -Mode ValidateTag -Tag $env:RETRY_TAG
+          } else {
+            $version = & ./tools/calver.ps1 -Mode Prepare
+          }
+          if ($version -isnot [string] -or $version -cnotmatch '^[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)$') {
+            throw 'CalVer script did not return exactly one release version.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build and verify Windows installer
+        env:
+          VERSION: ${{ steps.calver.outputs.version }}
+        run: |
+          mise exec -- cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
+          mise exec -- cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
+          & ./tools/build-installer.ps1 -Version $env:VERSION
+          $setup = 'dist/ramdisk-windows-x64-setup.exe'
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Windows installer missing.' }
+          $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  ramdisk-windows-x64-setup.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
+
+      - name: Publish preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ steps.calver.outputs.version }}
+          RETRY_TAG: ${{ inputs.retry_tag }}
+        run: |
+          $tag = "v$env:VERSION"
+          if (-not $env:RETRY_TAG) {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- Cargo.toml Cargo.lock
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot stage release version.' }
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 1) {
+              git commit -m "chore(release): prepare $env:VERSION"
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot commit release version.' }
+            } elseif ($LASTEXITCODE -ne 0) { throw 'Cannot check release version changes.' }
+            git tag $tag
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot create release tag.' }
+            git push --atomic origin "HEAD:refs/heads/$env:DEFAULT_BRANCH" "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot publish version commit and tag; review the branch and retry.' }
+          }
+          gh release create $tag dist/ramdisk-windows-x64-setup.exe dist/ramdisk-windows-x64-setup.exe.sha256 --verify-tag --generate-notes --prerelease
+          if ($LASTEXITCODE -ne 0) { throw "Release upload failed. Retry with tag $tag after reviewing GitHub." }

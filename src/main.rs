@@ -22,25 +22,26 @@ fn main() {
 
 #[cfg(windows)]
 fn run() -> windows::Result<()> {
+    use ramdisk::cli::{parse, Command};
     use std::{env, path::PathBuf};
     let args: Vec<String> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd] if cmd == "--version" => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
-        [cmd] if cmd == "dependencies" => dependencies::check(None)?,
-        [cmd, backend] if cmd == "dependencies" => dependencies::check(Some(&PathBuf::from(backend)))?,
-        [cmd] if cmd == "install" => tasks::install(&PathBuf::from(r"D:\program\memefs\memefs-x64.exe"))?,
-        [cmd, backend] if cmd == "install" => tasks::install(&PathBuf::from(backend))?,
-        [cmd, sid] if cmd == "mount" => mount::run(sid)?,
-        [cmd] if cmd == "watch" => watchdog::run()?,
-        [cmd] if cmd == "probe" => watchdog::probe()?,
-        [cmd] if cmd == "restore" => watchdog::restore()?,
-        [cmd] if cmd == "status" => tasks::status()?,
-        [cmd] if cmd == "start" => tasks::start()?,
-        [cmd] if cmd == "stop" => tasks::stop()?,
-        [cmd] if cmd == "uninstall" => tasks::uninstall()?,
-        [] => help(),
-        [cmd] if cmd == "--help" => help(),
-        _ => return Err("Unknown command; use --help".into()),
+    match parse(&args) {
+        Ok(Command::Version) => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
+        Ok(Command::Dependencies(path)) => dependencies::check(path.as_deref())?,
+        Ok(Command::Install(path)) => {
+            let backend = path.unwrap_or_else(|| PathBuf::from(r"D:\program\memefs\memefs-x64.exe"));
+            tasks::install(&backend)?;
+        }
+        Ok(Command::Mount(sid)) => mount::run(&sid)?,
+        Ok(Command::Watch) => watchdog::run()?,
+        Ok(Command::Probe) => watchdog::probe()?,
+        Ok(Command::Restore) => watchdog::restore()?,
+        Ok(Command::Status) => tasks::status()?,
+        Ok(Command::Start) => tasks::start()?,
+        Ok(Command::Stop) => tasks::stop()?,
+        Ok(Command::Uninstall) => tasks::uninstall()?,
+        Ok(Command::Help) => help(),
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }

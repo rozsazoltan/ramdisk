@@ -1,0 +1,92 @@
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    Dependencies(Option<PathBuf>),
+    Install(Option<PathBuf>),
+    Mount(String),
+    Watch,
+    Probe,
+    Restore,
+    Status,
+    Start,
+    Stop,
+    Uninstall,
+}
+
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    match args {
+        [] => Ok(Command::Help),
+        [cmd] if cmd == "--help" => Ok(Command::Help),
+        [cmd] if cmd == "--version" => Ok(Command::Version),
+        [cmd] if cmd == "dependencies" => Ok(Command::Dependencies(None)),
+        [cmd, backend] if cmd == "dependencies" => {
+            Ok(Command::Dependencies(Some(PathBuf::from(backend))))
+        }
+        [cmd] if cmd == "install" => Ok(Command::Install(None)),
+        [cmd, backend] if cmd == "install" => Ok(Command::Install(Some(PathBuf::from(backend)))),
+        [cmd, sid] if cmd == "mount" => Ok(Command::Mount(sid.clone())),
+        [cmd] if cmd == "watch" => Ok(Command::Watch),
+        [cmd] if cmd == "probe" => Ok(Command::Probe),
+        [cmd] if cmd == "restore" => Ok(Command::Restore),
+        [cmd] if cmd == "status" => Ok(Command::Status),
+        [cmd] if cmd == "start" => Ok(Command::Start),
+        [cmd] if cmd == "stop" => Ok(Command::Stop),
+        [cmd] if cmd == "uninstall" => Ok(Command::Uninstall),
+        _ => Err("Unknown command; use --help".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_every_command() {
+        assert_eq!(parse(&args(&[])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));
+        assert_eq!(
+            parse(&args(&["dependencies"])),
+            Ok(Command::Dependencies(None))
+        );
+        assert_eq!(
+            parse(&args(&["dependencies", "memefs.exe"])),
+            Ok(Command::Dependencies(Some(PathBuf::from("memefs.exe"))))
+        );
+        assert_eq!(parse(&args(&["install"])), Ok(Command::Install(None)));
+        assert_eq!(
+            parse(&args(&["install", "memefs.exe"])),
+            Ok(Command::Install(Some(PathBuf::from("memefs.exe"))))
+        );
+        assert_eq!(
+            parse(&args(&["mount", "S-1-5-21-1"])),
+            Ok(Command::Mount("S-1-5-21-1".into()))
+        );
+        for (arg, command) in [
+            ("watch", Command::Watch),
+            ("probe", Command::Probe),
+            ("restore", Command::Restore),
+            ("status", Command::Status),
+            ("start", Command::Start),
+            ("stop", Command::Stop),
+            ("uninstall", Command::Uninstall),
+        ] {
+            assert_eq!(parse(&args(&[arg])), Ok(command));
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_and_extra_arguments() {
+        assert!(parse(&args(&["unknown"])).is_err());
+        assert!(parse(&args(&["status", "extra"])).is_err());
+        assert!(parse(&args(&["mount"])).is_err());
+        assert!(parse(&args(&["install", "one", "two"])).is_err());
+    }
+}

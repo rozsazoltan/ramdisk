@@ -119,7 +119,11 @@ pub fn default_backend() -> Result<PathBuf> {
     unsafe {
         CoTaskMemFree(raw.cast());
     }
-    Ok(PathBuf::from(base).join("memefs").join("memefs-x64.exe"))
+    Ok(backend_in(Path::new(&base)))
+}
+
+fn backend_in(program_files: &Path) -> PathBuf {
+    program_files.join("memefs").join("memefs-x64.exe")
 }
 
 fn winfsp_dir() -> Result<PathBuf> {
@@ -293,7 +297,10 @@ fn report(name: &str, result: Result<()>) -> bool {
 }
 
 pub fn check(path: Option<&Path>) -> Result<()> {
-    let backend = path.map(Path::to_path_buf).map(Ok).unwrap_or_else(default_backend);
+    let backend = path
+        .map(Path::to_path_buf)
+        .map(Ok)
+        .unwrap_or_else(default_backend);
     let backend_ok = report(
         "MemFs Extended v3.5",
         backend.and_then(|p| {
@@ -340,6 +347,14 @@ pub fn check(path: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_default_lives_under_program_files() {
+        assert_eq!(
+            backend_in(Path::new(r"C:\Program Files")),
+            PathBuf::from(r"C:\Program Files\memefs\memefs-x64.exe")
+        );
+    }
 
     #[test]
     fn cng_sha256_matches_known_vector() {

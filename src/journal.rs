@@ -84,7 +84,11 @@ pub trait Store {
 
 pub fn transition<S: Store>(store: &mut S, snapshot: &Snapshot, ram: &Value) -> io::Result<()> {
     for (name, original) in [("TEMP", &snapshot.temp), ("TMP", &snapshot.tmp)] {
-        if store.read(name)?.as_ref() == Some(ram) {
+        // Compare bytes, not the registry kind: a type rewrite still points at RAM.
+        if store
+            .read(name)?
+            .is_some_and(|value| value.bytes == ram.bytes)
+        {
             match original {
                 Some(value) => store.write(name, value)?,
                 None => store.delete(name)?,
@@ -184,6 +188,24 @@ mod tests {
     }
 
     #[test]
+    fn restore_accepts_the_ram_path_with_another_kind() {
+        let original = Snapshot {
+            temp: Some(value(b"C:\\Temp", 2)),
+            tmp: None,
+        };
+        let ram = ram_value();
+        let mut fake = Fake {
+            temp: Some(Value {
+                kind: 2,
+                bytes: ram.bytes.clone(),
+            }),
+            ..Fake::default()
+        };
+        transition(&mut fake, &original, &ram).unwrap();
+        assert_eq!(fake.temp, original.temp);
+    }
+
+    #[test]
     fn partial_restore_is_retryable_and_failed_write_propagates() {
         let original = Snapshot {
             temp: Some(value(b"C:\\Temp", 2)),
@@ -201,6 +223,13 @@ mod tests {
         fake.fail_tmp_write = false;
         transition(&mut fake, &original, &ram).unwrap();
         assert_eq!(fake.tmp, original.tmp);
+    }
+
+    #[test]
+    fn ram_value_matches_the_registry_string() {
+        let mut bytes: Vec<u8> = RAM_TEMP.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        bytes.extend([0, 0]);
+        assert_eq!(ram_value(), Value { kind: 1, bytes });
     }
 
     #[test]

@@ -20,7 +20,7 @@ mod tests {
         let mut fixture = [0u8; 52];
         fixture[0..4].copy_from_slice(&0xFEEF04BD_u32.to_le_bytes());
         fixture[8..12].copy_from_slice(&((2u32 << 16) | 2).to_le_bytes());
-        fixture[12..16].copy_from_slice(&((26323u32 << 16) | 0).to_le_bytes());
+        fixture[12..16].copy_from_slice(&(26323u32 << 16).to_le_bytes());
         assert_eq!(decode_fixed_version(&fixture).unwrap(), (2, 2, 26323, 0));
     }
 

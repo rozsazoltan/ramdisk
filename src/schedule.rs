@@ -10,6 +10,7 @@ fn xml(value: &str) -> String {
 }
 
 pub fn task_xml(exe: &Path, sid: &str, mount: bool) -> String {
+    let sid = xml(sid);
     let trigger = if mount {
         "<BootTrigger><Enabled>true</Enabled></BootTrigger>".into()
     } else {
@@ -25,6 +26,7 @@ pub fn task_xml(exe: &Path, sid: &str, mount: bool) -> String {
     } else {
         "watch".into()
     };
+    let working_directory = exe.parent().unwrap_or_else(|| Path::new(""));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -41,7 +43,7 @@ pub fn task_xml(exe: &Path, sid: &str, mount: bool) -> String {
   <Actions Context="Owner"><Exec><Command>{}</Command><Arguments>{arguments}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions>
 </Task>"#,
         xml(&exe.to_string_lossy()),
-        xml(&exe.parent().unwrap().to_string_lossy())
+        xml(&working_directory.to_string_lossy())
     )
 }
 
@@ -80,5 +82,12 @@ mod tests {
         let xml = task_xml(Path::new(r"C:\A&B\<RAM>\ramdisk.exe"), "S-1-5-21-1", true);
         assert!(xml.contains(r"C:\A&amp;B\&lt;RAM&gt;\ramdisk.exe"));
         assert!(!xml.contains("<RAM>"));
+    }
+
+    #[test]
+    fn escapes_sid_and_tolerates_a_missing_parent() {
+        let xml = task_xml(Path::new(""), "S-1-<script>", true);
+        assert!(xml.contains("<Arguments>mount S-1-&lt;script&gt;</Arguments>"));
+        assert!(xml.contains("<WorkingDirectory></WorkingDirectory>"));
     }
 }

@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `install` without a path now uses `%ProgramFiles%\memefs\memefs-x64.exe`
+  instead of a developer-specific location.
+
 ### Fixed
 
 - Preserve the original user `TEMP` and `TMP` registry values and restore them

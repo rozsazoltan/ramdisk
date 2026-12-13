@@ -84,12 +84,11 @@ drive. Verify R: is absent and the user TEMP settings are correct.
 .\target\release\ramdisk.exe install
 ```
 
-The built-in backend path is `D:\program\memefs\memefs-x64.exe`. Pass the actual
-backend path instead. The upstream installer defaults to
-`%ProgramFiles%\memefs\memefs-x64.exe`:
+Without a path, `install` uses `%ProgramFiles%\memefs\memefs-x64.exe`, the
+upstream installer default. Pass another path when the backend lives elsewhere:
 
 ```powershell
-.\target\release\ramdisk.exe install "$env:ProgramFiles\memefs\memefs-x64.exe"
+.\target\release\ramdisk.exe install "D:\tools\memefs\memefs-x64.exe"
 ```
 
 Installation copies the controller and existing backend into `%ProgramFiles%\RAMDisk`, restricts directory permissions, then registers and starts both tasks. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable. Do not provide an untrusted executable. Existing install directories and tasks are rejected rather than overwritten.

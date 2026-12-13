@@ -23,13 +23,16 @@ fn main() {
 #[cfg(windows)]
 fn run() -> windows::Result<()> {
     use ramdisk::cli::{parse, Command};
-    use std::{env, path::PathBuf};
+    use std::env;
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args) {
         Ok(Command::Version) => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
         Ok(Command::Dependencies(path)) => dependencies::check(path.as_deref())?,
         Ok(Command::Install(path)) => {
-            let backend = path.unwrap_or_else(|| PathBuf::from(r"D:\program\memefs\memefs-x64.exe"));
+            let backend = match path {
+                Some(path) => path,
+                None => dependencies::default_backend()?,
+            };
             tasks::install(&backend)?;
         }
         Ok(Command::Mount(sid)) => mount::run(&sid)?,

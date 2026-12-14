@@ -10,7 +10,10 @@ try {
     try {
         & git init --quiet
         if ($LASTEXITCODE -ne 0) { throw 'git init failed.' }
-        & git -c core.editor=true -c user.name=CalVer -c user.email=calver@example.invalid commit --allow-empty -m init --quiet
+        & git config user.name CalVer
+        & git config user.email calver@example.invalid
+        if ($LASTEXITCODE -ne 0) { throw 'git config failed.' }
+        & git -c core.editor=true commit --allow-empty -m init --quiet
         if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
         [IO.File]::WriteAllText((Join-Path $temp 'Cargo.toml'), "[package]`nname = `"ramdisk`"`nversion = `"2026.12.0`"`n")
         [IO.File]::WriteAllText((Join-Path $temp 'Cargo.lock'), "[[package]]`nname = `"ramdisk`"`nversion = `"2026.12.0`"`n")

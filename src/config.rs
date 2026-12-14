@@ -1,0 +1,252 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_DRIVE: char = 'R';
+pub const DEFAULT_FOLDER: &str = "Temp";
+pub const DEFAULT_RAM_GIB: u32 = 8;
+pub const MIN_RAM_GIB: u32 = 1;
+pub const MAX_RAM_GIB: u32 = 128;
+pub const MAX_FALLBACK_MESSAGE: usize = 500;
+
+const RESERVED_FOLDERS: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub drive_letter: char,
+    pub temp_folder: String,
+    pub ram_gib: u32,
+    pub autostart: bool,
+    pub fallback_message: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            drive_letter: DEFAULT_DRIVE,
+            temp_folder: DEFAULT_FOLDER.to_string(),
+            ram_gib: DEFAULT_RAM_GIB,
+            autostart: true,
+            fallback_message: String::new(),
+        }
+    }
+}
+
+fn valid_folder(folder: &str) -> Result<(), String> {
+    if folder.is_empty() || folder.len() > 128 {
+        return Err("Temp folder must be 1-128 characters".into());
+    }
+    if folder != folder.trim() || folder.ends_with('.') {
+        return Err("Temp folder cannot start or end with a space or end with a dot".into());
+    }
+    if folder == "." || folder == ".." {
+        return Err("Temp folder must be a folder name, not a relative path".into());
+    }
+    if folder.chars().any(|c| {
+        c < ' ' || c == '\x7f' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return Err("Temp folder contains characters Windows does not allow in a file name".into());
+    }
+    let base = folder.split('.').next().unwrap_or(folder).to_ascii_uppercase();
+    if RESERVED_FOLDERS.contains(&base.as_str()) {
+        return Err("Temp folder uses a reserved Windows device name".into());
+    }
+    Ok(())
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.drive_letter.is_ascii_uppercase() {
+            return Err("Drive letter must be A-Z".into());
+        }
+        valid_folder(&self.temp_folder)?;
+        if !(MIN_RAM_GIB..=MAX_RAM_GIB).contains(&self.ram_gib) {
+            return Err(format!(
+                "RAM size must be between {MIN_RAM_GIB} and {MAX_RAM_GIB} GiB"
+            ));
+        }
+        if self.fallback_message.chars().count() > MAX_FALLBACK_MESSAGE {
+            return Err(format!(
+                "Fallback message cannot exceed {MAX_FALLBACK_MESSAGE} characters"
+            ));
+        }
+        if self
+            .fallback_message
+            .chars()
+            .any(|c| (c < ' ' && c != '\n' && c != '\t') || c == '\x7f')
+        {
+            return Err("Fallback message contains control characters".into());
+        }
+        Ok(())
+    }
+
+    pub fn normalize(&mut self) {
+        self.drive_letter = self.drive_letter.to_ascii_uppercase();
+        self.temp_folder = self.temp_folder.trim().to_string();
+        self.fallback_message = self.fallback_message.trim().to_string();
+    }
+
+    pub fn root(&self) -> String {
+        format!("{}:\\", self.drive_letter)
+    }
+
+    pub fn temp_dir(&self) -> String {
+        format!("{}{}", self.root(), self.temp_folder)
+    }
+
+    pub fn ready_file(&self) -> String {
+        format!("{}.ramdisk-ready", self.root())
+    }
+
+    pub fn mount_point(&self) -> String {
+        format!(r"\\.\{}:", self.drive_letter)
+    }
+
+    pub fn ram_bytes(&self) -> u64 {
+        u64::from(self.ram_gib) * 1024 * 1024 * 1024
+    }
+
+    pub fn fallback_text(&self, base: &str) -> String {
+        let extra = self.fallback_message.trim();
+        if extra.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}\n\n{extra}")
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
+        };
+        let config: Self = serde_json::from_str(&text)
+            .map_err(|error| format!("Invalid config {}: {error}", path.display()))?;
+        config
+            .validate()
+            .map_err(|error| format!("Invalid config {}: {error}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
+        }
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|error| format!("Cannot serialize config: {error}"))?;
+        json.push('\n');
+        let temporary = PathBuf::from(format!("{}.tmp", path.display()));
+        fs::write(&temporary, json)
+            .map_err(|error| format!("Cannot write {}: {error}", temporary.display()))?;
+        fs::rename(&temporary, path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            format!("Cannot replace {}: {error}", path.display())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_keep_previous_drive_folder_and_size() {
+        let config = Config::default();
+        assert_eq!(config.root(), "R:\\");
+        assert_eq!(config.temp_dir(), r"R:\Temp");
+        assert_eq!(config.ready_file(), r"R:\.ramdisk-ready");
+        assert_eq!(config.mount_point(), r"\\.\R:");
+        assert_eq!(config.ram_bytes(), 8 * 1024 * 1024 * 1024);
+        assert!(config.autostart);
+    }
+
+    #[test]
+    fn derives_paths_from_settings() {
+        let config = Config {
+            drive_letter: 'Q',
+            temp_folder: "Scratch".into(),
+            ram_gib: 12,
+            autostart: false,
+            fallback_message: "Check IT.".into(),
+        };
+        config.validate().unwrap();
+        assert_eq!(config.temp_dir(), r"Q:\Scratch");
+        assert_eq!(config.mount_point(), r"\\.\Q:");
+        assert_eq!(config.ram_bytes(), 12 * 1024 * 1024 * 1024);
+        assert_eq!(config.fallback_text("Fallback"), "Fallback\n\nCheck IT.");
+    }
+
+    #[test]
+    fn rejects_unsafe_settings() {
+        let mut config = Config::default();
+        for folder in [
+            "", " ", "Temp ", "Temp.", ".", "..", "a/b", r"a\b", "a:b", "CON", "nul.txt", "x?",
+        ] {
+            config.temp_folder = folder.into();
+            assert!(config.validate().is_err(), "folder {folder:?} accepted");
+        }
+        config.temp_folder = "Temp".into();
+        config.drive_letter = 'r';
+        assert!(config.validate().is_err());
+        config.drive_letter = 'R';
+        config.ram_gib = 0;
+        assert!(config.validate().is_err());
+        config.ram_gib = MAX_RAM_GIB + 1;
+        assert!(config.validate().is_err());
+        config.ram_gib = 8;
+        config.fallback_message = "x".repeat(MAX_FALLBACK_MESSAGE + 1);
+        assert!(config.validate().is_err());
+        config.fallback_message = "bad\x07text".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn missing_optional_fields_fall_back_to_defaults() {
+        let config: Config = serde_json::from_str(r#"{"ram_gib":4}"#).unwrap();
+        assert_eq!(config.ram_gib, 4);
+        assert_eq!(config.drive_letter, 'R');
+        assert_eq!(config.temp_folder, "Temp");
+        assert!(config.autostart);
+    }
+
+    #[test]
+    fn missing_file_is_default_and_saved_file_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("ramdisk-config-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("RAMDisk").join("config.json");
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+        let mut config = Config::default();
+        config.drive_letter = 'S';
+        config.autostart = false;
+        config.fallback_message = "Line".into();
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        fs::write(&path, "{broken").unwrap();
+        assert!(Config::load(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_gui_input() {
+        let mut config = Config {
+            drive_letter: 'r',
+            temp_folder: "  Temp  ".into(),
+            fallback_message: "  hello  ".into(),
+            ..Config::default()
+        };
+        config.normalize();
+        assert_eq!(config.drive_letter, 'R');
+        assert_eq!(config.temp_folder, "Temp");
+        assert_eq!(config.fallback_message, "hello");
+        config.validate().unwrap();
+    }
+}

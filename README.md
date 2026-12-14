@@ -93,7 +93,32 @@ upstream installer default. Pass another path when the backend lives elsewhere:
 
 Installation copies the controller and existing backend into `%ProgramFiles%\RAMDisk`, restricts directory permissions, then registers and starts both tasks. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable. Do not provide an untrusted executable. Existing install directories and tasks are rejected rather than overwritten.
 
-The controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP. This does not guarantee compatibility with all installers.
+By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP. This does not guarantee compatibility with all installers.
+
+## Settings
+
+The drive letter, temp folder name, RAM size, autostart and optional extra
+fallback message are stored in `%ProgramData%\RAMDisk\config.json`. Defaults are
+`R:`, `Temp`, 8 GiB, autostart enabled and an empty extra message. Print the
+effective settings with:
+
+```powershell
+.\target\release\ramdisk.exe config
+```
+
+Change settings from the GUI, or edit a copy of the printed JSON and apply it
+from an elevated PowerShell using your own account:
+
+```powershell
+.\target\release\ramdisk.exe apply .\settings.json
+```
+
+Applying changes is fail-closed: if RAMDisk tasks exist, they are stopped,
+the original `TEMP`/`TMP` values are restored using the old settings, and the
+tasks are recreated without starting them. Start RAMDisk afterwards. A drive
+letter already in use or the Windows system drive is rejected. With autostart
+disabled, manual `start` still works; boot and logon triggers are disabled.
+The extra fallback message is appended to fallback notifications.
 
 ## Commands
 
@@ -111,6 +136,8 @@ for install and uninstall; the saved settings belong to that account.
 
 `stop` unmounts and destroys RAM disk contents. The watchdog remains active to
 restore the previous user `TEMP` and `TMP` values and show a native popup.
+The watchdog reads the settings from `%ProgramData%\RAMDisk\config.json` and
+compares the saved original values against the configured RAM temp path.
 RAMDisk restores the registry type and contents, or removes a value that was
 originally absent. It leaves values alone if the user has since changed them.
 
@@ -121,7 +148,7 @@ protected installation directory.
 
 ## Verification
 
-Check the two scheduled tasks, `R:\Temp` write access and the stored user TEMP values:
+Check the two scheduled tasks, the configured temp folder write access and the stored user TEMP values:
 
 ```powershell
 Get-ScheduledTask -TaskName 'RAMDisk*' | Select-Object TaskName, State

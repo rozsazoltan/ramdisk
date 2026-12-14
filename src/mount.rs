@@ -4,12 +4,18 @@ use std::{env, fs, os::windows::process::CommandExt, path::Path, process::{Comma
 pub fn run(sid: &str) -> Result<()> {
     win::require_admin()?;
     if !win::valid_sid(sid) || sid == "S-1-5-18" { return Err("Invalid interactive user SID".into()); }
-    if Path::new(win::ROOT).try_exists()? { return Err("R: is already mounted; refusing to replace it".into()); }
+    let config = crate::settings::load()?;
+    let root = config.root();
+    if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted; refusing to replace it").into()); }
     let exe = env::current_exe()?.with_file_name("memefs-x64.exe");
     let sddl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;{sid})");
+    let size = config.ram_bytes().to_string();
+    let mount_point = config.mount_point();
+    let temp = config.temp_dir();
+    let ready = config.ready_file();
     let job = win::Job::new()?;
     let mut child = Command::new(&exe)
-        .args(["-i", "-F", "NTFS", "-l", "RAMDisk", "-s", "8589934592", "-m", r"\\.\R:", "-S", &sddl])
+        .args(["-i", "-F", "NTFS", "-l", "RAMDisk", "-s", &size, "-m", &mount_point, "-S", &sddl])
         .current_dir(exe.parent().ok_or("Invalid executable path")?)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(win::CREATE_NO_WINDOW).spawn()?;
@@ -17,18 +23,18 @@ pub fn run(sid: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = child.try_wait()? { return Err(format!("memefs exited: {status}").into()); }
-        if Path::new(win::ROOT).try_exists()? { break; }
+        if Path::new(&root).try_exists()? { break; }
         if Instant::now() >= deadline { return Err("Mount timed out".into()); }
         thread::sleep(Duration::from_millis(300));
     }
-    fs::create_dir(win::TEMP)?;
-    win::checked(win::system_tool("icacls.exe")?.args([win::TEMP, "/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
-    win::checked(win::system_tool("icacls.exe")?.args([win::TEMP, "/setowner", &format!("*{sid}")]))?;
-    fs::write(win::READY, b"ready")?;
-    win::checked(win::system_tool("icacls.exe")?.args([win::READY, "/grant:r", &format!("*{sid}:(R)")]))?;
+    fs::create_dir(&temp)?;
+    win::checked(win::system_tool("icacls.exe")?.arg(&temp).args(["/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
+    win::checked(win::system_tool("icacls.exe")?.arg(&temp).args(["/setowner", &format!("*{sid}")]))?;
+    fs::write(&ready, b"ready")?;
+    win::checked(win::system_tool("icacls.exe")?.arg(&ready).args(["/grant:r", &format!("*{sid}:(R)")]))?;
     loop {
         if let Some(status) = child.try_wait()? { return Err(format!("memefs exited: {status}").into()); }
-        fs::write(win::READY, b"ready")?;
+        fs::write(&ready, b"ready")?;
         thread::sleep(Duration::from_secs(2));
     }
 }

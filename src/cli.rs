@@ -5,6 +5,8 @@ pub enum Command {
     Help,
     Version,
     Dependencies(Option<PathBuf>),
+    Config,
+    Apply(PathBuf),
     Install(Option<PathBuf>),
     Mount(String),
     Watch,
@@ -25,6 +27,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         [cmd, backend] if cmd == "dependencies" => {
             Ok(Command::Dependencies(Some(PathBuf::from(backend))))
         }
+        [cmd] if cmd == "config" => Ok(Command::Config),
+        [cmd, path] if cmd == "apply" => Ok(Command::Apply(PathBuf::from(path))),
         [cmd] if cmd == "install" => Ok(Command::Install(None)),
         [cmd, backend] if cmd == "install" => Ok(Command::Install(Some(PathBuf::from(backend)))),
         [cmd, sid] if cmd == "mount" => Ok(Command::Mount(sid.clone())),
@@ -59,6 +63,11 @@ mod tests {
         assert_eq!(
             parse(&args(&["dependencies", "memefs.exe"])),
             Ok(Command::Dependencies(Some(PathBuf::from("memefs.exe"))))
+        );
+        assert_eq!(parse(&args(&["config"])), Ok(Command::Config));
+        assert_eq!(
+            parse(&args(&["apply", "settings.json"])),
+            Ok(Command::Apply(PathBuf::from("settings.json")))
         );
         assert_eq!(parse(&args(&["install"])), Ok(Command::Install(None)));
         assert_eq!(

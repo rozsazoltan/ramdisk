@@ -11,6 +11,8 @@ mod user_temp;
 mod tasks;
 #[cfg(windows)]
 mod dependencies;
+#[cfg(windows)]
+mod settings;
 
 #[cfg(windows)]
 fn main() {
@@ -28,6 +30,8 @@ fn run() -> windows::Result<()> {
     match parse(&args) {
         Ok(Command::Version) => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
         Ok(Command::Dependencies(path)) => dependencies::check(path.as_deref())?,
+        Ok(Command::Config) => settings::print()?,
+        Ok(Command::Apply(path)) => settings::apply_file(&path)?,
         Ok(Command::Install(path)) => {
             let backend = match path {
                 Some(path) => path,
@@ -51,7 +55,7 @@ fn run() -> windows::Result<()> {
 
 #[cfg(windows)]
 fn help() {
-    println!("ramdisk {}\n  dependencies [memefs-exe]\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
+    println!("ramdisk {}\n  dependencies [memefs-exe]\n  config\n  apply <config.json>\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(not(windows))]

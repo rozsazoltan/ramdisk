@@ -1,9 +1,6 @@
 use std::{ffi::OsStr, io, mem, os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt}, path::PathBuf, process::{Child, Command, Output}, ptr};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub const ROOT: &str = "R:\\";
-pub const TEMP: &str = r"R:\Temp";
-pub const READY: &str = r"R:\.ramdisk-ready";
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 type Handle = *mut std::ffi::c_void;
 

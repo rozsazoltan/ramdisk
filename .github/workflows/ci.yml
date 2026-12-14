@@ -12,9 +12,8 @@ concurrency:
 
 jobs:
   build:
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Windows, X64, mr-boxington]
-    timeout-minutes: 25
+    runs-on: windows-2022
+    timeout-minutes: 35
     defaults:
       run:
         shell: pwsh

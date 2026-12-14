@@ -258,7 +258,7 @@ mod registry {
 
     pub struct Environment;
 
-    pub fn capture() -> io::Result<()> {
+    pub fn capture(ram_temp: &str) -> io::Result<()> {
         if journal()?.is_some() {
             return Ok(());
         }
@@ -267,36 +267,36 @@ mod registry {
             temp: store.read("TEMP")?,
             tmp: store.read("TMP")?,
         };
-        reject_stale_ram(&snapshot, &ram_value())?;
+        reject_stale_ram(&snapshot, &ram_value(ram_temp))?;
         save(&snapshot)
     }
 
-    pub fn restore() -> io::Result<bool> {
+    pub fn restore(ram_temp: &str) -> io::Result<bool> {
         let Some(snapshot) = journal()? else {
             return Ok(false);
         };
         let mut environment = Environment;
-        transition(&mut environment, &snapshot, &ram_value())?;
+        transition(&mut environment, &snapshot, &ram_value(ram_temp))?;
         clear_journal()?;
         Ok(true)
     }
 
-    pub fn set_ram() -> io::Result<()> {
-        capture()?;
+    pub fn set_ram(ram_temp: &str) -> io::Result<()> {
+        capture(ram_temp)?;
         let mut environment = Environment;
-        let value = ram_value();
+        let value = ram_value(ram_temp);
         environment.write("TEMP", &value)?;
         environment.write("TMP", &value)
     }
 }
 
 #[cfg(windows)]
-pub fn restore() -> std::io::Result<bool> {
+pub fn restore(ram_temp: &str) -> std::io::Result<bool> {
     // Stop the watchdog before manual restore; concurrent journal writers are unsupported.
-    registry::restore()
+    registry::restore(ram_temp)
 }
 
 #[cfg(windows)]
-pub fn set_ram() -> std::io::Result<()> {
-    registry::set_ram()
+pub fn set_ram(ram_temp: &str) -> std::io::Result<()> {
+    registry::set_ram(ram_temp)
 }

@@ -4,10 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Configurable drive letter, temp folder name, RAM size, autostart and optional
+  extra fallback message in `%ProgramData%\RAMDisk\config.json`, with `config`
+  and privileged `apply <config.json>` CLI commands.
+
 ### Changed
 
 - `install` without a path now uses `%ProgramFiles%\memefs\memefs-x64.exe`
   instead of a developer-specific location.
+- Watchdog messaging and TEMP restoration follow the configured RAM temp path
+  and append the optional fallback message.
 
 ### Fixed
 

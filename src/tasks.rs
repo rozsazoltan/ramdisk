@@ -1,5 +1,5 @@
-use crate::{watchdog, windows::{self as win, Result}};
-use ramdisk::schedule::task_xml;
+use crate::{settings, watchdog, windows::{self as win, Result}};
+use ramdisk::{config::Config, schedule::task_xml};
 use std::{env, fs, path::{Path, PathBuf}, process::Output, thread, time::{Duration, Instant}};
 const MOUNT_TASK: &str = "RAMDisk";
 const WATCH_TASK: &str = "RAMDisk-Watchdog";
@@ -7,18 +7,49 @@ const WATCH_TASK: &str = "RAMDisk-Watchdog";
 fn sch(args: &[&str]) -> Result<Output> { win::checked(win::system_tool("schtasks.exe")?.args(args)) }
 fn exists(name: &str) -> Result<bool> { Ok(win::system_tool("schtasks.exe")?.args(["/Query", "/TN", name]).output()?.status.success()) }
 fn task_end(name: &str) { let _ = sch(&["/End", "/TN", name]); }
-fn install_dir() -> Result<PathBuf> {
+pub fn install_dir() -> Result<PathBuf> {
     let base = env::var_os("ProgramW6432").or_else(|| env::var_os("ProgramFiles")).ok_or("Program Files path missing")?;
     Ok(PathBuf::from(base).join("RAMDisk"))
+}
+pub fn tasks_exist() -> Result<bool> { Ok(exists(MOUNT_TASK)? || exists(WATCH_TASK)?) }
+fn create_tasks(config: &Config) -> Result<()> {
+    let sid = win::user_sid()?;
+    let dir = install_dir()?;
+    let exe = dir.join("ramdisk.exe");
+    if !exe.is_file() { return Err(format!("Installed executable not found: {}", exe.display()).into()); }
+    let mount_xml = dir.join("mount-task.xml");
+    let watch_xml = dir.join("watch-task.xml");
+    fs::write(&mount_xml, task_xml(&exe, &sid, true, config.autostart))?;
+    fs::write(&watch_xml, task_xml(&exe, &sid, false, config.autostart))?;
+    let result = (|| -> Result<()> {
+        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", MOUNT_TASK, "/XML"]).arg(&mount_xml).args(["/RU", "SYSTEM"]))?;
+        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", WATCH_TASK, "/XML"]).arg(&watch_xml))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        task_end(MOUNT_TASK);
+        let _ = sch(&["/Delete", "/TN", MOUNT_TASK, "/F"]);
+        task_end(WATCH_TASK);
+        let _ = sch(&["/Delete", "/TN", WATCH_TASK, "/F"]);
+        return Err(error);
+    }
+    Ok(())
+}
+pub fn register_tasks(config: &Config) -> Result<()> {
+    win::require_admin()?;
+    win::require_user()?;
+    create_tasks(config)
 }
 pub fn install(backend: &Path) -> Result<()> {
     win::require_admin()?;
     win::require_user()?;
     let sid = win::user_sid()?;
+    let config = settings::load()?;
     if !backend.is_file() { return Err(format!("memefs not found: {}", backend.display()).into()); }
     // Refuse to replace an active mount: its volatile data may still be needed.
-    if Path::new(win::ROOT).try_exists()? { return Err("R: is already mounted. Stop previous tasks first.".into()); }
-    if exists(MOUNT_TASK)? || exists(WATCH_TASK)? { return Err("Old RAMDisk tasks exist. Remove them with ramdisk uninstall before installing.".into()); }
+    let root = config.root();
+    if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted. Stop previous tasks first.").into()); }
+    if tasks_exist()? { return Err("Old RAMDisk tasks exist. Remove them with ramdisk uninstall before installing.".into()); }
     let dir = install_dir()?;
     if dir.exists() { return Err(format!("Installation directory already exists: {}. Inspect and remove it manually before reinstalling.", dir.display()).into()); }
     fs::create_dir(&dir)?;
@@ -27,13 +58,9 @@ pub fn install(backend: &Path) -> Result<()> {
     let exe = dir.join("ramdisk.exe");
     fs::copy(env::current_exe()?, &exe)?;
     fs::copy(backend, dir.join("memefs-x64.exe"))?;
-    let mount_xml = dir.join("mount-task.xml");
-    let watch_xml = dir.join("watch-task.xml");
-    fs::write(&mount_xml, task_xml(&exe, &sid, true))?;
-    fs::write(&watch_xml, task_xml(&exe, &sid, false))?;
+    settings::save(&config)?;
     let result = (|| -> Result<()> {
-        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", MOUNT_TASK, "/XML"]).arg(&mount_xml).args(["/RU", "SYSTEM"]))?;
-        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", WATCH_TASK, "/XML"]).arg(&watch_xml))?;
+        create_tasks(&config)?;
         start()
     })();
     if let Err(error) = result {
@@ -55,7 +82,7 @@ pub fn stop() -> Result<()> {
     sch(&["/End", "/TN", MOUNT_TASK])?;
     Ok(())
 }
-pub fn uninstall() -> Result<()> {
+pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
     win::require_admin()?;
     win::require_user()?;
     // Stop the watchdog first so it cannot overwrite the explicit restore.
@@ -64,15 +91,21 @@ pub fn uninstall() -> Result<()> {
         task_end(WATCH_TASK);
         sch(&["/Delete", "/TN", WATCH_TASK, "/F"])?;
     }
-    watchdog::restore()?;
+    watchdog::restore_with(&config.temp_dir())?;
     if exists(MOUNT_TASK)? {
         sch(&["/Change", "/TN", MOUNT_TASK, "/DISABLE"])?;
         task_end(MOUNT_TASK);
         sch(&["/Delete", "/TN", MOUNT_TASK, "/F"])?;
     }
+    let root = config.root();
     let until = Instant::now() + Duration::from_secs(10);
-    while Path::new(win::ROOT).try_exists()? && Instant::now() < until { thread::sleep(Duration::from_millis(250)); }
-    if Path::new(win::ROOT).try_exists()? { eprintln!("R: still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive."); }
+    while Path::new(&root).try_exists()? && Instant::now() < until { thread::sleep(Duration::from_millis(250)); }
+    if Path::new(&root).try_exists()? { return Err(format!("{root} is still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive.").into()); }
+    Ok(())
+}
+pub fn uninstall() -> Result<()> {
+    let config = settings::load()?;
+    stop_and_remove_restoring(&config)?;
     println!("Tasks removed; original Windows TEMP/TMP settings restored where unchanged. Installed files, if present, remain in {}", install_dir()?.display());
     Ok(())
 }

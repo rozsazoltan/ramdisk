@@ -9,12 +9,13 @@ fn xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-pub fn task_xml(exe: &Path, sid: &str, mount: bool) -> String {
+pub fn task_xml(exe: &Path, sid: &str, mount: bool, autostart: bool) -> String {
     let sid = xml(sid);
+    let enabled = if autostart { "true" } else { "false" };
     let trigger = if mount {
-        "<BootTrigger><Enabled>true</Enabled></BootTrigger>".into()
+        format!("<BootTrigger><Enabled>{enabled}</Enabled></BootTrigger>")
     } else {
-        format!("<LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>")
+        format!("<LogonTrigger><Enabled>{enabled}</Enabled><UserId>{sid}</UserId></LogonTrigger>")
     };
     let principal = if mount {
         "<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>".into()
@@ -57,6 +58,7 @@ mod tests {
             Path::new(r"C:\Program Files\RAMDisk\ramdisk.exe"),
             "S-1-5-21-1",
             true,
+            true,
         );
         assert!(xml.contains("<BootTrigger><Enabled>true</Enabled></BootTrigger>"));
         assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
@@ -69,24 +71,32 @@ mod tests {
             Path::new(r"C:\Program Files\RAMDisk\ramdisk.exe"),
             "S-1-5-21-1",
             false,
+            false,
         );
         assert!(xml.contains(
-            "<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1</UserId></LogonTrigger>"
+            "<LogonTrigger><Enabled>false</Enabled><UserId>S-1-5-21-1</UserId></LogonTrigger>"
         ));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<Arguments>watch</Arguments>"));
     }
 
     #[test]
+    fn can_disable_autostart_without_disabling_manual_start() {
+        let xml = task_xml(Path::new(r"C:\RAMDisk\ramdisk.exe"), "S-1-5-21-1", true, false);
+        assert!(xml.contains("<BootTrigger><Enabled>false</Enabled></BootTrigger>"));
+        assert!(!xml.contains("<MultipleInstancesPolicy>Disabled</MultipleInstancesPolicy>"));
+    }
+
+    #[test]
     fn escapes_paths_in_xml() {
-        let xml = task_xml(Path::new(r"C:\A&B\<RAM>\ramdisk.exe"), "S-1-5-21-1", true);
+        let xml = task_xml(Path::new(r"C:\A&B\<RAM>\ramdisk.exe"), "S-1-5-21-1", true, true);
         assert!(xml.contains(r"C:\A&amp;B\&lt;RAM&gt;\ramdisk.exe"));
         assert!(!xml.contains("<RAM>"));
     }
 
     #[test]
     fn escapes_sid_and_tolerates_a_missing_parent() {
-        let xml = task_xml(Path::new(""), "S-1-<script>", true);
+        let xml = task_xml(Path::new(""), "S-1-<script>", true, true);
         assert!(xml.contains("<Arguments>mount S-1-&lt;script&gt;</Arguments>"));
         assert!(xml.contains("<WorkingDirectory></WorkingDirectory>"));
     }

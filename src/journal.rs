@@ -1,7 +1,5 @@
 use std::io;
 
-pub const RAM_TEMP: &str = r"R:\Temp";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
     pub kind: u32,
@@ -14,8 +12,8 @@ pub struct Snapshot {
     pub tmp: Option<Value>,
 }
 
-pub fn ram_value() -> Value {
-    let mut bytes: Vec<u8> = RAM_TEMP.encode_utf16().flat_map(u16::to_le_bytes).collect();
+pub fn ram_value(path: &str) -> Value {
+    let mut bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes.extend([0, 0]);
     Value { kind: 1, bytes }
 }
@@ -106,7 +104,7 @@ pub fn reject_stale_ram(snapshot: &Snapshot, ram: &Value) -> io::Result<()> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "TEMP/TMP points to R:\\Temp without a saved original; refusing to guess",
+            "TEMP/TMP points to the RAM disk without a saved original; refusing to guess",
         ));
     }
     Ok(())
@@ -193,7 +191,7 @@ mod tests {
             temp: Some(value(b"C:\\Temp", 2)),
             tmp: None,
         };
-        let ram = ram_value();
+        let ram = ram_value(r"R:\Temp");
         let mut fake = Fake {
             temp: Some(Value {
                 kind: 2,
@@ -227,9 +225,15 @@ mod tests {
 
     #[test]
     fn ram_value_matches_the_registry_string() {
-        let mut bytes: Vec<u8> = RAM_TEMP.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut bytes: Vec<u8> = r"Q:\Scratch"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         bytes.extend([0, 0]);
-        assert_eq!(ram_value(), Value { kind: 1, bytes });
+        assert_eq!(
+            ram_value(r"Q:\Scratch"),
+            Value { kind: 1, bytes }
+        );
     }
 
     #[test]

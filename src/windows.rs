@@ -57,9 +57,7 @@ pub fn checked(cmd: &mut Command) -> Result<Output> {
     }
     Ok(result)
 }
-pub fn valid_sid(sid: &str) -> bool {
-    sid.starts_with("S-1-") && sid[4..].split('-').count() >= 2 && sid[4..].split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
+pub use ramdisk::sid::valid_sid;
 pub fn user_sid() -> Result<String> {
     let output = checked(system_tool("whoami.exe")?.args(["/user", "/fo", "csv", "/nh"]))?;
     let text = String::from_utf8_lossy(&output.stdout);

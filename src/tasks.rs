@@ -1,4 +1,5 @@
 use crate::{watchdog, windows::{self as win, Result}};
+use ramdisk::schedule::task_xml;
 use std::{env, fs, path::{Path, PathBuf}, process::Output, thread, time::{Duration, Instant}};
 const MOUNT_TASK: &str = "RAMDisk";
 const WATCH_TASK: &str = "RAMDisk-Watchdog";
@@ -6,26 +7,6 @@ const WATCH_TASK: &str = "RAMDisk-Watchdog";
 fn sch(args: &[&str]) -> Result<Output> { win::checked(win::system_tool("schtasks.exe")?.args(args)) }
 fn exists(name: &str) -> Result<bool> { Ok(win::system_tool("schtasks.exe")?.args(["/Query", "/TN", name]).output()?.status.success()) }
 fn task_end(name: &str) { let _ = sch(&["/End", "/TN", name]); }
-fn xml(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;") }
-fn task_xml(exe: &Path, sid: &str, mount: bool) -> String {
-    let trigger = if mount { "<BootTrigger><Enabled>true</Enabled></BootTrigger>".into() } else { format!("<LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger>") };
-    let principal = if mount { "<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>".into() } else { format!("<UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>") };
-    let arguments = if mount { format!("mount {sid}") } else { "watch".into() };
-    format!(r#"<?xml version="1.0" encoding="UTF-8"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers>{trigger}</Triggers>
-  <Principals><Principal id="Owner">{principal}</Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
-  </Settings>
-  <Actions Context="Owner"><Exec><Command>{}</Command><Arguments>{arguments}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions>
-</Task>"#, xml(&exe.to_string_lossy()), xml(&exe.parent().unwrap().to_string_lossy()))
-}
 fn install_dir() -> Result<PathBuf> {
     let base = env::var_os("ProgramW6432").or_else(|| env::var_os("ProgramFiles")).ok_or("Program Files path missing")?;
     Ok(PathBuf::from(base).join("RAMDisk"))

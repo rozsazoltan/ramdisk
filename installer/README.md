@@ -7,10 +7,10 @@ administrator access. Use a disposable VM to test setup and removal.
 
 ## Release from GitHub Actions
 
-Register a trusted Windows x64 self-hosted runner with the `mr-boxington`
-label. The runner account needs PowerShell 7, Git, GitHub CLI, MSVC x64 Build
-Tools, a Windows SDK, and Inno Setup 6 (`ISCC.exe`). Keep the runner software
-current for Node.js-based actions. Rust comes from `mise.toml` via jdx/mise.
+Both workflows use the GitHub-hosted `windows-2022` runner. The image includes
+PowerShell 7, Git, GitHub CLI, MSVC x64 Build Tools, a Windows SDK, and Inno
+Setup 6 (`ISCC.exe`). Rust comes from `mise.toml` via jdx/mise. The jobs are
+free for public repositories, so no self-hosted runner setup is needed.
 
 After merging the stack, open **Actions → Release Windows installer → Run
 workflow** on the default branch. The workflow selects the next UTC CalVer,

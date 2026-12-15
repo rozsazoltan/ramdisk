@@ -10,7 +10,11 @@ use ramdisk::config::{Config, MAX_FALLBACK_MESSAGE, MAX_RAM_GIB, MIN_RAM_GIB};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -93,6 +97,11 @@ struct DependencyStatus {
     winfsp: std::result::Result<(), String>,
 }
 
+enum SessionRefresh {
+    Session(Option<crate::statistics::Session>),
+    Stopped,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JobKind {
     Start,
@@ -146,6 +155,7 @@ pub struct App {
     present: bool,
     mounted: bool,
     status_known: bool,
+    session: Option<crate::statistics::Session>,
     notice: Option<Notice>,
     confirm: Option<Confirm>,
     backend: String,
@@ -154,6 +164,8 @@ pub struct App {
     admin: bool,
     system_drive: Option<char>,
     status_rx: Option<Receiver<Status>>,
+    session_rx: Option<Receiver<SessionRefresh>>,
+    session_refresh_enabled: Option<Arc<AtomicBool>>,
     deps_rx: Option<Receiver<DependencyStatus>>,
     job: Option<PendingJob>,
     profiles: Vec<crate::profiles::Profile>,
@@ -180,6 +192,7 @@ impl App {
             present: false,
             mounted: false,
             status_known: false,
+            session: None,
             notice: None,
             confirm: None,
             memfs_check: Err("Not checked yet".into()),
@@ -188,6 +201,8 @@ impl App {
             admin: win::is_admin(),
             system_drive: win::system_drive(),
             status_rx: None,
+            session_rx: None,
+            session_refresh_enabled: None,
             deps_rx: None,
             job: None,
             profiles: Vec::new(),
@@ -228,6 +243,36 @@ impl App {
             let _ = tx.send(read_status(&config));
             ctx.request_repaint();
         });
+    }
+
+    fn refresh_session_async(&mut self) {
+        if !self.mounted || self.page != Page::Overview {
+            if let Some(enabled) = &self.session_refresh_enabled {
+                enabled.store(false, Ordering::Relaxed);
+            }
+        } else if self.session_rx.is_none() {
+            let enabled = Arc::new(AtomicBool::new(true));
+            let worker_enabled = enabled.clone();
+            let config = self.saved.clone();
+            let ctx = self.ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            self.session_rx = Some(rx);
+            self.session_refresh_enabled = Some(enabled);
+            thread::spawn(move || {
+                while worker_enabled.load(Ordering::Relaxed) {
+                    if tx
+                        .send(SessionRefresh::Session(crate::statistics::read_session(&config)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    ctx.request_repaint();
+                    thread::sleep(Duration::from_secs(3));
+                }
+                let _ = tx.send(SessionRefresh::Stopped);
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn check_dependencies_async(&mut self) {
@@ -339,6 +384,9 @@ impl App {
                 self.mounted = status.mounted;
                 self.admin = status.admin;
                 self.status_known = status.status_known;
+                if !self.mounted {
+                    self.session = None;
+                }
             }
             Some(Err(())) => {
                 self.status_rx = None;
@@ -346,6 +394,28 @@ impl App {
                 self.notice = Some(Notice::error("Status check stopped unexpectedly."));
             }
             _ => {}
+        }
+
+        let mut session_worker_stopped = false;
+        if let Some(rx) = &self.session_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(SessionRefresh::Session(session)) => {
+                        if self.mounted && self.page == Page::Overview {
+                            self.session = session;
+                        }
+                    }
+                    Ok(SessionRefresh::Stopped) | Err(TryRecvError::Disconnected) => {
+                        session_worker_stopped = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if session_worker_stopped {
+            self.session_rx = None;
+            self.session_refresh_enabled = None;
         }
 
         let deps_result = self.deps_rx.as_ref().map(|rx| match rx.try_recv() {
@@ -430,19 +500,31 @@ impl App {
 
     fn stop_ramdisk(&mut self) {
         let old = self.saved.clone();
-        self.spawn_job(JobKind::Stop, move || match win::run_elevated(&["stop"]) {
-            Ok(()) => {
-                if wait_for(&old, false) {
-                    Notice::success(
-                        "RAM disk stopped. Original TEMP and TMP settings are restored.",
-                    )
-                } else {
-                    Notice::error(
-                        "Stop was requested, but the drive is still present. Check for a stale backend process.",
-                    )
+        self.session = None;
+        if let Some(enabled) = &self.session_refresh_enabled {
+            enabled.store(false, Ordering::Relaxed);
+        }
+        self.spawn_job(JobKind::Stop, move || {
+            let session = crate::statistics::snapshot(&old);
+            match win::run_elevated(&["stop"]) {
+                Ok(()) => {
+                    if wait_for(&old, false) {
+                        let mut message =
+                            "RAM disk stopped. Original TEMP and TMP settings are restored."
+                                .to_string();
+                        if let Some(session) = session {
+                            message.push(' ');
+                            message.push_str(&session.summary());
+                        }
+                        Notice::success(message)
+                    } else {
+                        Notice::error(
+                            "Stop was requested, but the drive is still present. Check for a stale backend process.",
+                        )
+                    }
                 }
+                Err(error) => Notice::error(error.to_string()),
             }
-            Err(error) => Notice::error(error.to_string()),
         });
     }
 
@@ -724,6 +806,38 @@ impl App {
                     }
                 }
             });
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            section_title(ui, "Session writes");
+            if let Some(session) = self.session {
+                let elapsed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|now| now.as_secs().saturating_sub(session.started))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!(
+                        "{} · uptime {}h {:02}m",
+                        session.summary(),
+                        elapsed / 3600,
+                        elapsed / 60 % 60
+                    ))
+                    .size(14.0)
+                    .color(TEXT),
+                );
+                self.ctx.request_repaint_after(Duration::from_secs(1));
+            } else {
+                ui.label(
+                    RichText::new("Session write estimate unavailable.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            }
+            ui.label(
+                RichText::new("Logical writes measured; this is not a measure of physical SSD savings.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
         });
         ui.add_space(14.0);
         ui.columns(2, |columns| {
@@ -1121,6 +1235,15 @@ impl App {
                 &mut self.draft.autostart,
                 RichText::new("Start automatically when Windows starts").size(14.0).color(TEXT),
             );
+            ui.checkbox(
+                &mut self.draft.statistics_csv,
+                RichText::new("Save session summaries to debug CSV on manual Stop").size(14.0).color(TEXT),
+            );
+            ui.label(
+                RichText::new("Session CSV is written by the elevated stop task; this app does not write it.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
             ui.add_space(14.0);
             field_label(ui, "Extra fallback message (optional)");
             ui.add(
@@ -1509,6 +1632,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background();
+        if !self.mounted {
+            self.session = None;
+        }
+        if self.page == Page::Overview && self.mounted {
+            self.refresh_session_async();
+        } else if let Some(enabled) = &self.session_refresh_enabled {
+            enabled.store(false, Ordering::Relaxed);
+        }
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

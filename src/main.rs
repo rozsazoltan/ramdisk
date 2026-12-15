@@ -5,6 +5,10 @@ mod windows;
 #[cfg(windows)]
 mod mount;
 #[cfg(windows)]
+mod statistics;
+#[cfg(windows)]
+mod write_counter;
+#[cfg(windows)]
 mod watchdog;
 #[cfg(windows)]
 mod user_temp;

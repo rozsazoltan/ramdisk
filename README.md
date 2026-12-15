@@ -78,7 +78,7 @@ open the GUI. The `gui` command does the same. The interface has four pages:
 - **Folders** lets you pick arbitrary folders to redirect onto the RAM disk
   while it is running. See [Folder redirection](#folder-redirection).
 - **Settings** edits the drive letter, temp folder, RAM limit, autostart and
-  extra fallback message. Saving stops and recreates installed tasks in the
+  extra fallback message, and can enable debug CSV statistics. Saving stops and recreates installed tasks in the
   stopped state and applies the settings after a UAC prompt.
 - **Setup** checks the pinned WinFsp and MemFs dependencies and installs or
   removes the Windows tasks after UAC approval. If MemFs is missing, a warning
@@ -138,6 +138,20 @@ upstream installer default. Pass another path when the backend lives elsewhere:
 Installation copies the controller, backend and the installed WinFsp `winfsp-x64.dll` (MemFs loads it from its own folder) into the protected `runtime` folder inside the application folder (`%ProgramFiles%\RAMDisk\runtime` for the default installer), protects the application and `%ProgramData%\RAMDisk` permissions, then registers and starts both tasks. The application folder must be on local NTFS with administrator-protected ancestors and no reparse points; unknown files are rejected. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable verified by SHA-256, and the copied WinFsp DLL is verified by version and SHA-256. Interrupted installations can be repaired by running the same command or Setup again. Source builds outside an installed protected folder refuse privileged installation and elevation.
 
 By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp` and `R:\Folders`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP and Folders. This does not guarantee compatibility with all installers.
+
+## Session write estimates
+
+Overview and a manual **Stop** report logical writes to the RAM volume in
+decimal GB, not measured physical SSD savings. Rewrites count again. The
+estimate includes internal activity such as heartbeat writes. WinFsp counters
+are sampled every two seconds and published with the RAM-resident heartbeat.
+The last few seconds of activity and multiple wraps of a single 32-bit
+counter between samples can be missed. Unsupported counters show no estimate.
+
+By default no statistics are written to SSD. With debug CSV enabled, a manual
+Stop appends one row to `statistics.csv` beside the protected controller,
+with UTC start and stop times, duration in seconds and estimated GB. An
+unreadable heartbeat, crash, shutdown or task replacement may leave no row.
 
 ## Folder redirection
 

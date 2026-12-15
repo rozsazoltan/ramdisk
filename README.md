@@ -163,8 +163,13 @@ Detection does not enable redirects. Sizes are estimates, not limits on future
 writes. MBX builds can fill the RAM disk and may need to rebuild lost artifacts.
 Keep MBX targets on disk if you need the resulting binaries after shutdown.
 
-Save and apply; the next time the RAM
-disk starts, the watchdog replaces each selected folder with a directory
+Close applications using the selected folders, then choose **Save & apply**.
+When only the folder selection changes, the running watchdog applies it
+without restarting the RAM disk. If the disk is stopped, start it first.
+The watchdog retries busy folders and restores removed redirects before
+applying new ones. Saving the selection does not mean every folder is ready.
+
+The watchdog replaces each selected folder with a directory
 junction into `R:\Folders`. The original folder is first renamed to a sibling
 backup named `<folder>.ramdisk-backup-<hash>`, so its contents stay on disk. If
 the RAM disk stops, falls back, or Windows shuts down, RAMDisk removes the
@@ -178,8 +183,8 @@ application folder), whole user profile/AppData/shell folders, the RAM disk
 drive, reparse points and nested or duplicate folder selections are refused.
 The configuration is stored in protected
 `%ProgramData%\RAMDisk\config.json` as the `redirect_folders` string array.
-Applying settings validates redirect paths before stopping tasks and restores
-the previous redirects first.
+Changes to other settings still stop the disk and recreate the tasks.
+Save any volatile files you need before applying those changes.
 
 ## Settings
 

@@ -1,5 +1,5 @@
 use crate::{runtime, tasks, windows as win};
-use ramdisk::config::Config;
+use ramdisk::config::{same_redirect_folder, Config};
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> win::Result<PathBuf> {
@@ -51,6 +51,36 @@ pub fn print() -> win::Result<()> {
     Ok(())
 }
 
+fn removed_folders(old: &Config, new: &Config) -> Vec<String> {
+    old.redirect_folders
+        .iter()
+        .filter(|folder| {
+            !new.redirect_folders
+                .iter()
+                .any(|active| same_redirect_folder(active, folder))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pending_restores(old: &Config, new: &Config) -> Vec<String> {
+    let mut pending = old.pending_redirect_restore.clone();
+    for folder in removed_folders(old, new) {
+        if !pending
+            .iter()
+            .any(|existing| same_redirect_folder(existing, &folder))
+        {
+            pending.push(folder);
+        }
+    }
+    pending.retain(|folder| {
+        !new.redirect_folders
+            .iter()
+            .any(|active| same_redirect_folder(active, folder))
+    });
+    pending
+}
+
 // Privileged helper invoked by the GUI with a config file from the user's profile.
 pub fn apply_file(incoming: &Path) -> win::Result<()> {
     win::require_admin()?;
@@ -59,6 +89,7 @@ pub fn apply_file(incoming: &Path) -> win::Result<()> {
         return Err("Settings file not found".into());
     }
     let mut new_config = Config::load(incoming)?;
+    new_config.pending_redirect_restore.clear();
     new_config.normalize();
     new_config.validate()?;
     crate::redirects::validate_config(&new_config)?;
@@ -75,17 +106,59 @@ pub fn apply_file(incoming: &Path) -> win::Result<()> {
         )
         .into());
     }
+    let folders_only = old_config.differs_only_in_redirect_folders(&new_config);
     let had_tasks = tasks::tasks_exist()?;
-    if had_tasks {
+    if folders_only {
+        new_config.pending_redirect_restore = pending_restores(&old_config, &new_config);
+    } else if had_tasks {
         tasks::stop_and_remove_restoring(&old_config)?;
+    } else {
+        new_config.pending_redirect_restore = pending_restores(&old_config, &new_config);
+        if old_config.drive_letter != new_config.drive_letter
+            && !new_config.pending_redirect_restore.is_empty()
+        {
+            return Err(
+                "Cannot change the RAM disk drive while folder restores are pending".into(),
+            );
+        }
     }
-    ensure_drive_free(&new_config)?;
+    new_config.validate()?;
+    crate::redirects::validate_config(&new_config)?;
+    if !folders_only {
+        ensure_drive_free(&new_config)?;
+    }
     save(&new_config)?;
     if had_tasks {
-        tasks::register_tasks(&new_config)?;
-        println!("Settings saved. RAMDisk was stopped; start it to apply the new settings.");
+        if folders_only {
+            println!("Folder settings saved. The watchdog will reconcile them without stopping the RAM disk.");
+        } else {
+            tasks::register_tasks(&new_config)?;
+            println!("Settings saved. RAMDisk was stopped; start it to apply the new settings.");
+        }
     } else {
         println!("Settings saved.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_restores_keep_prior_and_removed_but_drop_reselected_folders() {
+        let old = Config {
+            redirect_folders: vec![r"C:\Remove".into()],
+            pending_redirect_restore: vec![r"E:\Pending".into(), r"C:\Reselect".into()],
+            ..Config::default()
+        };
+        let new = Config {
+            redirect_folders: vec![r"c:\reselect\".into(), r"D:\New".into()],
+            ..old.clone()
+        };
+        assert_eq!(
+            pending_restores(&old, &new),
+            vec![r"E:\Pending".to_string(), r"C:\Remove".to_string()]
+        );
+    }
 }

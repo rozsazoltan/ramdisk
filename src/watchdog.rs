@@ -1,4 +1,4 @@
-use ramdisk::config::Config;
+use ramdisk::config::{same_redirect_folder, Config};
 use crate::windows::{self as win, Result};
 use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
@@ -197,7 +197,9 @@ pub fn run() -> Result<()> {
         if let Err(fallback_error) = &fallback {
             log(&format!("Fallback failed: {fallback_error}"));
         }
-        let redirect_fallback = crate::redirects::restore_all(&config);
+        let fallback_config = crate::settings::load().unwrap_or_else(|_| config.clone());
+        let restore_config = redirect_restore_config(&config, &fallback_config);
+        let redirect_fallback = crate::redirects::restore_all(&restore_config);
         if !redirect_fallback.is_ok() {
             log(&format!("Fallback folder restore failed: {}", redirect_fallback.errors.join("; ")));
         }
@@ -212,7 +214,7 @@ pub fn run() -> Result<()> {
         } else {
             "\n\nSome redirected folders could not be restored; close programs using them and check watchdog.log."
         };
-        win::popup(config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
+        win::popup(fallback_config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
         thread::sleep(Duration::from_secs(10));
     }
     result
@@ -234,9 +236,59 @@ fn report_redirect_error(message: &str, last_log: &mut Option<Instant>, notified
         );
     }
 }
+fn include_redirects(target: &mut Config, source: &Config) {
+    for folder in source.redirect_folders.iter().chain(&source.pending_redirect_restore) {
+        if !target.redirect_folders.iter().chain(&target.pending_redirect_restore)
+            .any(|existing| same_redirect_folder(existing, folder))
+        {
+            target.redirect_folders.push(folder.clone());
+        }
+    }
+}
+
+fn redirect_restore_config(first: &Config, second: &Config) -> Config {
+    let mut config = first.clone();
+    include_redirects(&mut config, second);
+    config
+}
+
+fn clear_redirect_tracking(config: &Config) -> Config {
+    let mut config = config.clone();
+    config.redirect_folders.clear();
+    config.pending_redirect_restore.clear();
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_tracking_keeps_partial_folders_and_deduplicates_paths() {
+        let first = Config {
+            redirect_folders: vec![r"C:\OldCache".into()],
+            pending_redirect_restore: vec![r"E:\Pending".into()],
+            ..Config::default()
+        };
+        let second = Config {
+            redirect_folders: vec![r"c:\oldcache\".into(), r"D:\NewCache".into()],
+            pending_redirect_restore: vec![r"E:\Pending".into()],
+            ..first.clone()
+        };
+        let merged = redirect_restore_config(&first, &second);
+        assert_eq!(merged.redirect_folders, vec![r"C:\OldCache".to_string(), r"D:\NewCache".to_string()]);
+        assert_eq!(merged.pending_redirect_restore, vec![r"E:\Pending".to_string()]);
+    }
+}
+
 fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let started = Instant::now();
     let ram_temp = config.temp_dir();
+    let mut desired = config.clone();
+    let mut tracked = config.clone();
+    if !*pending_restore {
+        tracked = clear_redirect_tracking(&tracked);
+    }
     let mut ram = false;
     let mut notified = false;
     let mut good = 0u32;
@@ -244,13 +296,30 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let mut last_redirect_log: Option<Instant> = None;
     let mut redirect_notified = false;
     loop {
+        match crate::settings::load() {
+            Ok(latest) if config.same_except_redirect_folders(&latest) => desired = latest,
+            Ok(latest) if latest != desired => report_redirect_error(
+                "Non-folder settings changed while the RAM disk was running; restart it to use those settings",
+                &mut last_redirect_log,
+                &mut redirect_notified,
+            ),
+            Err(error) => report_redirect_error(
+                &format!("Cannot reload folder settings: {error}"),
+                &mut last_redirect_log,
+                &mut redirect_notified,
+            ),
+            _ => {}
+        }
         let health = check_health();
         if health.is_ok() {
             good = good.saturating_add(1);
             if *pending_restore {
-                let out = crate::redirects::restore_all(config);
+                let restore_config = redirect_restore_config(&tracked, &desired);
+                let out = crate::redirects::restore_all(&restore_config);
                 if out.is_ok() {
                     *pending_restore = false;
+                    tracked = clear_redirect_tracking(&desired);
+                    redirects_applied = false;
                     redirect_notified = false;
                     if out.changed > 0 {
                         log(&format!("Folder redirects restored: {} changed", out.changed));
@@ -268,9 +337,12 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 ram = true; notified = false;
                 log(&format!("RAM disk ready: {ram_temp}"));
             }
-            if ram && !*pending_restore && !redirects_applied {
-                let out = crate::redirects::apply_all(config);
+            if ram && !*pending_restore && (!redirects_applied || tracked != desired) {
+                let mut attempted = tracked.clone();
+                include_redirects(&mut attempted, &desired);
+                let out = crate::redirects::reconcile(&attempted, &desired);
                 if out.is_ok() {
+                    tracked = desired.clone();
                     redirects_applied = true;
                     redirect_notified = false;
                     if out.changed > 0 {
@@ -280,6 +352,8 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                         ));
                     }
                 } else {
+                    tracked = attempted;
+                    redirects_applied = false;
                     report_redirect_error(
                         &format!("Folder redirect failed: {}", out.errors.join("; ")),
                         &mut last_redirect_log,
@@ -299,17 +373,22 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 log("Fallback: original Windows TEMP/TMP settings restored");
             }
             let mut fallback_redirect_error = None;
-            if redirects_applied || *pending_restore {
-                let out = crate::redirects::restore_all(config);
+            if redirects_applied || *pending_restore || !tracked.redirect_folders.is_empty()
+                || !tracked.pending_redirect_restore.is_empty()
+            {
+                let restore_config = redirect_restore_config(&tracked, &desired);
+                let out = crate::redirects::restore_all(&restore_config);
                 if out.is_ok() {
                     redirects_applied = false;
                     *pending_restore = false;
+                    tracked = clear_redirect_tracking(&desired);
                     if out.changed > 0 {
                         log(&format!("Fallback: restored {} redirected folders", out.changed));
                     }
                 } else {
                     redirects_applied = false;
                     *pending_restore = true;
+                    tracked = restore_config;
                     let message = format!("Fallback folder restore failed: {}", out.errors.join("; "));
                     report_redirect_error(&message, &mut last_redirect_log, &mut redirect_notified);
                     fallback_redirect_error = Some(message);

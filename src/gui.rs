@@ -84,6 +84,7 @@ struct Status {
     needs_repair: bool,
     present: bool,
     mounted: bool,
+    status_known: bool,
     admin: bool,
 }
 
@@ -144,6 +145,7 @@ pub struct App {
     needs_repair: bool,
     present: bool,
     mounted: bool,
+    status_known: bool,
     notice: Option<Notice>,
     confirm: Option<Confirm>,
     backend: String,
@@ -177,6 +179,7 @@ impl App {
             needs_repair: false,
             present: false,
             mounted: false,
+            status_known: false,
             notice: None,
             confirm: None,
             memfs_check: Err("Not checked yet".into()),
@@ -335,9 +338,11 @@ impl App {
                 self.present = status.present;
                 self.mounted = status.mounted;
                 self.admin = status.admin;
+                self.status_known = status.status_known;
             }
             Some(Err(())) => {
                 self.status_rx = None;
+                self.status_known = false;
                 self.notice = Some(Notice::error("Status check stopped unexpectedly."));
             }
             _ => {}
@@ -1186,6 +1191,7 @@ impl App {
         let busy = self.busy();
         let status_checking = self.status_rx.is_some();
         let deps_checking = self.deps_rx.is_some();
+        let actions_safe = !busy && self.status_known && !self.present;
         let winfsp_job = match self.job.as_ref().map(|job| job.kind) {
             Some(JobKind::WinFspInstall) => Some(true),
             Some(JobKind::WinFspUninstall) => Some(false),
@@ -1198,10 +1204,9 @@ impl App {
         } else {
             None
         };
-        let uninstall_winfsp_enabled = !busy
+        let uninstall_winfsp_enabled = actions_safe
             && self.winfsp_check.is_ok()
             && !self.installed
-            && !self.present
             && !self.tasks;
         let installed = self.installed;
         let present = self.present;
@@ -1222,6 +1227,7 @@ impl App {
             ui.add_space(10.0);
             dependency_row(
                 ui,
+                actions_safe,
                 "WinFsp Core 2.2.26323.0",
                 winfsp_pending,
                 &self.winfsp_check,
@@ -1230,7 +1236,7 @@ impl App {
                 |ui| {
                     ui.set_min_width(220.0);
                     ui.set_max_width(240.0);
-                    if menu_item(ui, !busy, "Install WinFsp...") {
+                    if menu_item(ui, actions_safe, "Install WinFsp...") {
                         winfsp_action = Some(true);
                         ui.close();
                     }
@@ -1258,6 +1264,7 @@ impl App {
             );
             dependency_row(
                 ui,
+                actions_safe,
                 "MemFs Extended v3.5",
                 deps_checking.then_some("Checking..."),
                 &self.memfs_check,
@@ -1266,7 +1273,7 @@ impl App {
                 |ui| {
                     ui.set_min_width(220.0);
                     ui.set_max_width(240.0);
-                    if menu_item(ui, !busy, "Browse...") {
+                    if menu_item(ui, actions_safe, "Browse...") {
                         pick_backend = true;
                         ui.close();
                     }
@@ -1279,6 +1286,17 @@ impl App {
                     );
                 },
             );
+            if !actions_safe {
+                ui.label(
+                    RichText::new(if self.present {
+                        "Stop the RAM disk and wait for the drive to disappear before changing dependencies."
+                    } else {
+                        "Dependency actions are unavailable until status checks and background operations finish."
+                    })
+                    .size(12.0)
+                    .color(WARNING),
+                );
+            }
             if !deps_checking && winfsp_job.is_none() {
                 ui.add_space(8.0);
                 if self.memfs_check.is_err() {
@@ -1357,7 +1375,7 @@ impl App {
                     .color(MUTED),
                 );
                 ui.add_space(12.0);
-                let can_install = !busy
+                let can_install = actions_safe
                     && self.dependencies_ready()
                     && !self.backend.trim().is_empty();
                 let action = if self.needs_repair {
@@ -1416,6 +1434,12 @@ impl App {
         let Some(confirm) = self.confirm else {
             return;
         };
+        if matches!(confirm, Confirm::WinFspUninstall)
+            && (self.busy() || !self.status_known || self.present)
+        {
+            self.confirm = None;
+            return;
+        }
         let (title, message, action) = match confirm {
             Confirm::Stop => (
                 "Stop RAM disk?",
@@ -1606,13 +1630,16 @@ fn read_status(config: &Config) -> Status {
     let tasks = tasks::tasks_exist().unwrap_or(false);
     let runtime_present = tasks::runtime_present();
     let runtime_ready = tasks::runtime_ready();
-    let present = Path::new(&config.root()).exists();
+    let present = Path::new(&config.root()).try_exists();
+    let status_known = present.is_ok();
+    let present = present.unwrap_or(false);
     Status {
         installed: tasks && runtime_ready,
         tasks,
         needs_repair: tasks || (runtime_present && !runtime_ready),
         present,
         mounted: present && Path::new(&config.ready_file()).is_file(),
+        status_known,
         admin: win::is_admin(),
     }
 }
@@ -1758,6 +1785,7 @@ fn notice_banner(ui: &mut egui::Ui, notice: &Notice) {
 
 fn dependency_row(
     ui: &mut egui::Ui,
+    menu_enabled: bool,
     name: &str,
     pending: Option<&str>,
     result: &std::result::Result<(), String>,
@@ -1768,7 +1796,9 @@ fn dependency_row(
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).size(13.0).color(TEXT));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.menu_button(RichText::new("...").size(14.0).color(TEXT), menu);
+            ui.add_enabled_ui(menu_enabled, |ui| {
+                ui.menu_button(RichText::new("...").size(14.0).color(TEXT), menu);
+            });
             if let Some(label) = pending {
                 pill(ui, label, ACCENT);
             } else {

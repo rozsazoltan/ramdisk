@@ -85,6 +85,8 @@ open the GUI. The `gui` command does the same. The interface has four pages:
   tells you to select `memefs-x64.exe` from the menu beside MemFs. RAMDisk copies
   the verified executable, the verified WinFsp user-mode DLL, the controller and
   a manifest into the protected `runtime` folder inside the application folder.
+  Stop the RAM disk before changing dependencies or repairing the runtime.
+  The menus stay locked until the configured drive disappears.
   The WinFsp menu opens Windows
   Installer for the
   [pinned MSI](https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi)

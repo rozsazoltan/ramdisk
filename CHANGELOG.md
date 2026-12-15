@@ -46,6 +46,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Lock dependency changes while the configured drive is present, even when
+  the RAM disk is not reporting a healthy heartbeat.
 - Create redirect targets inside the existing RAM disk Folders directory
   without requesting permission to create directories at the drive root.
 - Pass the drive-letter mount point (`R:`) to MemFs instead of `\\.\R:`, and

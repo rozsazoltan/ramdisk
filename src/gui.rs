@@ -33,6 +33,7 @@ const ERROR: Color32 = Color32::from_rgb(0xfc, 0xa5, 0xa5);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    Folders,
     Settings,
     Setup,
 }
@@ -391,7 +392,7 @@ impl App {
     fn save_settings(&mut self) {
         let mut next = self.draft.clone();
         next.normalize();
-        if let Err(error) = next.validate() {
+        if let Err(error) = crate::redirects::validate_config(&next) {
             self.notice = Some(Notice::error(error));
             return;
         }
@@ -488,6 +489,7 @@ impl App {
         ui.add_space(22.0);
         for (page, title) in [
             (Page::Overview, "Overview"),
+            (Page::Folders, "Folders"),
             (Page::Settings, "Settings"),
             (Page::Setup, "Setup"),
         ] {
@@ -691,6 +693,159 @@ impl App {
                 }
             }
         });
+    }
+
+    fn folders(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Folders",
+            "Redirect selected folders onto the RAM disk while it is running.",
+        );
+        let mut normalized = self.draft.clone();
+        normalized.normalize();
+        let validation = crate::redirects::validate_config(&normalized);
+        let changed = normalized != self.saved;
+        let busy = self.busy();
+        let mut add_clicked = false;
+        let mut remove: Option<usize> = None;
+        let mut save_clicked = false;
+        let mut discard_clicked = false;
+        card(ui, |ui| {
+            section_title(ui, "Redirected folders");
+            ui.label(
+                RichText::new(
+                    "Each listed folder is moved aside to a sibling backup and replaced by a directory junction to the RAM disk while RAMDisk is running. The original contents remain on disk and return when the RAM disk stops or falls back.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if self.draft.redirect_folders.is_empty() {
+                ui.label(
+                    RichText::new("No folders are redirected yet.")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            }
+            for (index, folder) in self.draft.redirect_folders.iter().enumerate() {
+                egui::Frame::new()
+                    .fill(INPUT)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(folder).monospace().size(12.5).color(TEXT),
+                                );
+                                let target = crate::redirects::target_path(&normalized, folder)
+                                    .unwrap_or_else(|_| "Invalid path".into());
+                                ui.label(
+                                    RichText::new(format!("Target: {target}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_button(ui, !busy, "Remove").clicked() {
+                                    remove = Some(index);
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            ui.add_space(4.0);
+            if secondary_button(ui, !busy, "Add folder...").clicked() {
+                add_clicked = true;
+            }
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            section_title(ui, "Important");
+            ui.label(
+                RichText::new(
+                    "Files created in a redirected folder exist only on the RAM disk and disappear when it stops or Windows restarts. Close programs using a folder before enabling or removing it. System folders and whole user profile folders are refused.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(14.0);
+        if let Err(error) = &validation {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x2a, 0x17, 0x17))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x7f, 0x1d, 0x1d)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(error).size(13.0).color(ERROR));
+                });
+            ui.add_space(12.0);
+        }
+        ui.horizontal(|ui| {
+            if primary_button(ui, !busy && validation.is_ok() && changed, "Save & apply").clicked() {
+                save_clicked = true;
+            }
+            if secondary_button(ui, changed, "Discard changes").clicked() {
+                discard_clicked = true;
+            }
+        });
+        if busy {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Waiting for background checks to finish before saving.")
+                    .size(12.0)
+                    .color(WARNING),
+            );
+        }
+        if self.installed {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Applying folder changes stops and recreates the installed tasks after restoring current redirects. Start the RAM disk again afterwards.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        }
+        if add_clicked {
+            match win::pick_folder("Select a folder to place on the RAM disk") {
+                Ok(Some(path)) => {
+                    let result = (|| -> std::result::Result<Config, String> {
+                        let mut candidate = self.draft.clone();
+                        candidate.normalize();
+                        let source = crate::redirects::validate_pick(&path, &candidate)?;
+                        candidate.redirect_folders.push(source);
+                        crate::redirects::validate_config(&candidate)?;
+                        Ok(candidate)
+                    })();
+                    match result {
+                        Ok(candidate) => {
+                            self.draft = candidate;
+                            self.notice = None;
+                        }
+                        Err(error) => self.notice = Some(Notice::error(error)),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.notice = Some(Notice::error(error.to_string())),
+            }
+        }
+        if let Some(index) = remove {
+            if index < self.draft.redirect_folders.len() {
+                self.draft.redirect_folders.remove(index);
+                self.notice = None;
+            }
+        }
+        if save_clicked {
+            self.save_settings();
+        } else if discard_clicked {
+            self.draft = self.saved.clone();
+            self.notice = None;
+        }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
@@ -1126,6 +1281,7 @@ impl App {
     fn page_ui(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Overview => self.overview(ui),
+            Page::Folders => self.folders(ui),
             Page::Settings => self.settings(ui),
             Page::Setup => self.setup(ui),
         }

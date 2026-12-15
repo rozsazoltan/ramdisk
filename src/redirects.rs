@@ -1,0 +1,671 @@
+use crate::{runtime, windows as win};
+use ramdisk::config::{normalize_redirect_folder, Config};
+use std::{
+    ffi::{c_void, OsStr},
+    fs,
+    io,
+    os::windows::{ffi::OsStrExt, fs::MetadataExt},
+    path::Path,
+    ptr,
+};
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const OPEN_EXISTING: u32 = 3;
+const SHARE_ALL: u32 = 0x7;
+const MAX_REPARSE_BUFFER: usize = 16 * 1024;
+
+type Handle = *mut c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateDirectoryW(name: *const u16, attributes: *const c_void) -> i32;
+    fn RemoveDirectoryW(name: *const u16) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        attributes: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn DeviceIoControl(
+        handle: Handle,
+        code: u32,
+        input: *const c_void,
+        input_size: u32,
+        output: *mut c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
+}
+
+#[derive(Default)]
+pub struct Outcome {
+    pub changed: usize,
+    pub active: usize,
+    pub errors: Vec<String>,
+}
+
+impl Outcome {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+    fn describe(label: &str, outcome: &Outcome) -> String {
+        if outcome.errors.is_empty() {
+            format!("{label}: {} active, {} changed", outcome.active, outcome.changed)
+        } else {
+            format!("{label}: {}", outcome.errors.join("; "))
+        }
+    }
+    pub fn describe_restore(&self) -> String {
+        Self::describe("Folder restore", self)
+    }
+}
+
+fn wide_path(path: &str) -> Vec<u16> {
+    let path = path.trim_end_matches('\\');
+    let converted = if path.starts_with(r"\\") {
+        format!(r"\\?\UNC\{}", &path[2..])
+    } else {
+        format!(r"\\?\{}", path)
+    };
+    OsStr::new(&converted).encode_wide().chain(Some(0)).collect()
+}
+
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn redirect_hash(source: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for unit in source.to_lowercase().encode_utf16() {
+        hash ^= u64::from(unit);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn folders_root(config: &Config) -> String {
+    format!("{}Folders", config.root())
+}
+
+pub fn target_path(config: &Config, source: &str) -> Result<String, String> {
+    let source = normalize_redirect_folder(source)?;
+    Ok(format!("{}\\{}", folders_root(config), redirect_hash(&source)))
+}
+
+pub fn backup_path(source: &str) -> Result<String, String> {
+    let source = normalize_redirect_folder(source)?;
+    let path = Path::new(&source);
+    let parent = path.parent().ok_or("Redirect folder has no parent")?;
+    let leaf = path.file_name().and_then(|name| name.to_str()).ok_or("Invalid redirect folder name")?;
+    let name = format!("{leaf}.ramdisk-backup-{}", redirect_hash(&source));
+    Ok(parent.join(name).to_string_lossy().into_owned())
+}
+
+fn lower_path(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').replace('/', "\\").to_lowercase()
+}
+
+fn valid_folder_string(path: &str) -> Result<String, String> {
+    normalize_redirect_folder(path)
+}
+
+fn overlaps(path: &str, protected: &str) -> bool {
+    let p = path.trim_end_matches('\\').to_lowercase();
+    let q = protected.trim_end_matches('\\').to_lowercase();
+    p == q || p.starts_with(&format!("{q}\\")) || q.starts_with(&format!("{p}\\"))
+}
+
+fn equal_or_ancestor(path: &str, protected: &str) -> bool {
+    let p = path.trim_end_matches('\\').to_lowercase();
+    let q = protected.trim_end_matches('\\').to_lowercase();
+    p == q || q.starts_with(&format!("{p}\\"))
+}
+
+pub fn validate_source(source: &str, config: &Config) -> Result<String, String> {
+    let source = valid_folder_string(source)?;
+    let drive = source.as_bytes()[0].to_ascii_uppercase() as char;
+    if drive == config.drive_letter.to_ascii_uppercase() {
+        return Err(format!("Cannot redirect a folder on the RAM disk drive: {source}"));
+    }
+    let lower = source.to_lowercase();
+    let leaf = Path::new(&source)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid redirect folder name")?
+        .to_lowercase();
+    if lower.as_bytes().get(2) == Some(&b'\\')
+        && !lower[3..].contains('\\')
+        && matches!(
+            leaf.as_str(),
+            "$recycle.bin" | "system volume information" | "recovery" | "boot" | "config.msi"
+                | "documents and settings" | "perflogs"
+        )
+    {
+        return Err(format!("This Windows system folder cannot be redirected: {source}"));
+    }
+    let windows = win::windows_directory().map_err(|error| error.to_string())?;
+    let profile = runtime::profile_dir().map_err(|error| error.to_string())?;
+    let protected = [
+        windows,
+        runtime::program_files().map_err(|e| e.to_string())?,
+        runtime::program_files_x86().map_err(|e| e.to_string())?,
+        runtime::program_data().map_err(|e| e.to_string())?,
+    ];
+    for path in &protected {
+        if overlaps(&source, &lower_path(path)) {
+            return Err(format!("System folder cannot be redirected: {source}"));
+        }
+    }
+    if equal_or_ancestor(&source, &lower_path(&profile))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("AppData")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Desktop")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Documents")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Downloads")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Pictures")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Music")))
+        || equal_or_ancestor(&source, &lower_path(&profile.join("Videos")))
+    {
+        return Err(format!("User profile or shell folder cannot be redirected: {source}"));
+    }
+    if let Ok(local) = runtime::local_app_data() {
+        if equal_or_ancestor(&source, &lower_path(&local)) {
+            return Err(format!("AppData folder cannot be redirected as a whole: {source}"));
+        }
+    }
+    if let Ok(roaming) = runtime::roaming_app_data() {
+        if equal_or_ancestor(&source, &lower_path(&roaming)) {
+            return Err(format!("AppData folder cannot be redirected as a whole: {source}"));
+        }
+    }
+    if let Ok(app) = runtime::app_dir() {
+        if overlaps(&source, &lower_path(&app)) {
+            return Err(format!("The RAMDisk application folder cannot be redirected: {source}"));
+        }
+    }
+    Ok(source)
+}
+
+pub fn validate_pick(path: &str, config: &Config) -> Result<String, String> {
+    let source = validate_source(path, config)?;
+    let meta = fs::symlink_metadata(&source)
+        .map_err(|error| format!("Cannot inspect {source}: {error}"))?;
+    if is_reparse(&meta) || !meta.is_dir() {
+        return Err(format!("{source} must be a regular folder, not a shortcut or reparse point"));
+    }
+    let parent = Path::new(&source).parent().ok_or("Redirect folder has no parent")?;
+    runtime::ensure_local_ntfs(parent).map_err(|e| e.to_string())?;
+    runtime::reject_reparse_components(parent).map_err(|e| e.to_string())?;
+    Ok(source)
+}
+
+pub fn validate_config(config: &Config) -> Result<(), String> {
+    config.validate()?;
+    for folder in &config.redirect_folders {
+        validate_source(folder, config)?;
+    }
+    Ok(())
+}
+
+fn read_junction_target(path: &str) -> Result<Option<String>, String> {
+    let name = wide_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        return Err(format!("Could not open reparse point {}: {}", path, io::Error::last_os_error()));
+    }
+    let mut buffer = vec![0u16; MAX_REPARSE_BUFFER / 2];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 2) as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    let error = io::Error::last_os_error();
+    unsafe { CloseHandle(handle); }
+    if ok == 0 {
+        return Err(format!("Could not read reparse point {}: {error}", path));
+    }
+    if returned < 16 {
+        return Err("Invalid reparse point data".into());
+    }
+    let tag = u32::from_u16_pair(buffer[0], buffer[1]);
+    if tag != IO_REPARSE_TAG_MOUNT_POINT {
+        return Ok(None);
+    }
+    let substitute_offset = buffer[4] as usize;
+    let substitute_length = buffer[5] as usize;
+    if substitute_offset % 2 != 0 || substitute_length % 2 != 0 || substitute_length == 0 {
+        return Err("Invalid junction name data".into());
+    }
+    let start = 8 + substitute_offset / 2;
+    let end = start + substitute_length / 2;
+    if end > buffer.len() || end * 2 > returned as usize {
+        return Err("Truncated junction name data".into());
+    }
+    let value = String::from_utf16(&buffer[start..end]).map_err(|e| e.to_string())?;
+    let value = value.trim_end_matches('\0').trim_start_matches(r"\??\");
+    Ok(Some(value.trim_end_matches('\\').to_string()))
+}
+
+trait U16Pair {
+    fn from_u16_pair(low: u16, high: u16) -> u32;
+}
+impl U16Pair for u32 {
+    fn from_u16_pair(low: u16, high: u16) -> u32 {
+        u32::from(low) | (u32::from(high) << 16)
+    }
+}
+
+fn same_target(actual: &str, expected: &str) -> bool {
+    actual.trim_end_matches('\\').eq_ignore_ascii_case(expected.trim_end_matches('\\'))
+}
+
+enum SourceState {
+    Missing,
+    NormalDir,
+    Junction(String),
+    OtherReparse,
+}
+
+fn inspect_source(source: &str) -> Result<SourceState, String> {
+    match fs::symlink_metadata(source) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SourceState::Missing),
+        Err(error) => return Err(format!("Cannot inspect {source}: {error}")),
+        Ok(meta) => {
+            if is_reparse(&meta) {
+                return match read_junction_target(source)? {
+                    Some(target) => Ok(SourceState::Junction(target)),
+                    None => Ok(SourceState::OtherReparse),
+                };
+            }
+            if !meta.is_dir() {
+                return Err(format!("Not a folder: {source}"));
+            }
+            Ok(SourceState::NormalDir)
+        }
+    }
+}
+
+fn create_junction(source: &str, target: &str) -> Result<(), String> {
+    let name = wide_path(source);
+    if unsafe { CreateDirectoryW(name.as_ptr(), ptr::null()) } == 0 {
+        return Err(format!("Cannot create folder {}: {}", source, io::Error::last_os_error()));
+    }
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            SHARE_ALL,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_dir(source);
+        return Err(format!("Cannot open folder for junction {}: {}", source, error));
+    }
+    let substitute: Vec<u16> = format!(r"\??\{target}").encode_utf16().collect();
+    let print: Vec<u16> = target.encode_utf16().collect();
+    let sub_bytes: Vec<u8> = substitute.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let pr_bytes: Vec<u8> = print.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let substitute_bytes = sub_bytes.len();
+    let print_offset = substitute_bytes + 2;
+    let print_bytes = pr_bytes.len();
+    let path_bytes = print_offset + print_bytes + 2;
+    let data_length = 8 + path_bytes;
+    let mut buffer = vec![0u8; 16 + path_bytes];
+    buffer[0..4].copy_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer[4..6].copy_from_slice(&(data_length as u16).to_le_bytes());
+    buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
+    buffer[10..12].copy_from_slice(&(substitute_bytes as u16).to_le_bytes());
+    buffer[12..14].copy_from_slice(&(print_offset as u16).to_le_bytes());
+    buffer[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+    buffer[16..16 + sub_bytes.len()].copy_from_slice(&sub_bytes);
+    buffer[16 + print_offset..16 + print_offset + pr_bytes.len()].copy_from_slice(&pr_bytes);
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    let error = io::Error::last_os_error();
+    unsafe { CloseHandle(handle); }
+    if ok == 0 {
+        let _ = fs::remove_dir(source);
+        return Err(format!("Cannot create junction {}: {}", source, error));
+    }
+    Ok(())
+}
+
+fn remove_junction(source: &str) -> Result<(), String> {
+    let name = wide_path(source);
+    if unsafe { RemoveDirectoryW(name.as_ptr()) } == 0 {
+        return Err(format!("Cannot remove junction {}: {}", source, io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn backup_ready(backup: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(backup) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Cannot inspect backup {}: {error}", backup)),
+        Ok(meta) => {
+            if is_reparse(&meta) || !meta.is_dir() {
+                return Err(format!("Backup path is not a regular folder: {backup}"));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn ensure_target(target: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if is_reparse(&meta) || !meta.is_dir() {
+                return Err(format!("RAM disk target is not a regular folder: {target}"));
+            }
+            return Ok(false);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Cannot inspect target {target}: {error}")),
+    }
+    if let Some(parent) = Path::new(target).parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return Err(format!("Cannot create target parent {}: {error}", parent.display()));
+        }
+    }
+    fs::create_dir(target).map_err(|error| format!("Cannot create target {target}: {error}"))?;
+    Ok(true)
+}
+
+fn apply_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), String> {
+    let state = inspect_source(source)?;
+    let parent = Path::new(source).parent().ok_or("Redirect folder has no parent")?;
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|error| format!("Parent folder {} is unavailable: {error}", parent.display()))?;
+    if is_reparse(&parent_meta) || !parent_meta.is_dir() {
+        return Err(format!("Parent folder must be a regular folder: {}", parent.display()));
+    }
+    runtime::ensure_local_ntfs(Path::new(source)).map_err(|e| e.to_string())?;
+    runtime::reject_reparse_components(parent).map_err(|e| e.to_string())?;
+    match state {
+        SourceState::Junction(actual) => {
+            if !same_target(&actual, target) {
+                return Err(format!("{} is a different junction (to {}); refusing to replace it", source, actual));
+            }
+            ensure_target(target)?;
+            return Ok((false, true));
+        }
+        SourceState::OtherReparse => {
+            return Err(format!("{} is a reparse point that RAMDisk does not manage", source));
+        }
+        SourceState::NormalDir => {
+            if backup_ready(backup)? {
+                return Err(format!("Backup folder already exists: {backup}"));
+            }
+        }
+        SourceState::Missing => {
+            if backup_ready(backup)? {
+                return Err(format!("Backup exists but {} is missing: {backup}", source));
+            }
+        }
+    }
+    let target_created = ensure_target(target)?;
+    if matches!(state, SourceState::Missing) {
+        if let Err(error) = create_junction(source, target) {
+            if target_created {
+                let _ = fs::remove_dir(target);
+            }
+            return Err(error);
+        }
+        return Ok((true, true));
+    }
+    if let Err(error) = fs::rename(source, backup) {
+        if target_created {
+            let _ = fs::remove_dir(target);
+        }
+        return Err(format!("Cannot move {} aside (close programs using it): {error}", source));
+    }
+    if let Err(error) = create_junction(source, target) {
+        let rollback = fs::rename(backup, source);
+        let cleanup = if target_created { fs::remove_dir(target) } else { Ok(()) };
+        return Err(match (rollback, cleanup) {
+            (Ok(()), Ok(())) => error,
+            (rollback, cleanup) => format!(
+                "{error}; rollback failed (backup remains at {backup}): rename={:?}, cleanup={:?}",
+                rollback.err().map(|e| e.to_string()),
+                cleanup.err().map(|e| e.to_string())
+            ),
+        });
+    }
+    Ok((true, true))
+}
+
+fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), String> {
+    let state = inspect_source(source)?;
+    let backup_exists = backup_ready(backup)?;
+    match state {
+        SourceState::Junction(actual) => {
+            if !same_target(&actual, target) {
+                return Err(format!("{} is a different junction (to {}); refusing to remove it", source, actual));
+            }
+            remove_junction(source)?;
+            if backup_exists {
+                fs::rename(backup, source)
+                    .map_err(|error| format!("Junction removed, but restoring backup {} failed: {error}", backup))?;
+            } else {
+                fs::create_dir(source)
+                    .map_err(|error| format!("Junction removed, but recreating {} failed: {error}", source))?;
+            }
+            Ok((true, false))
+        }
+        SourceState::Missing => {
+            if backup_exists {
+                fs::rename(backup, source)
+                    .map_err(|error| format!("Cannot restore backup {}: {error}", backup))?;
+                Ok((true, false))
+            } else {
+                Ok((false, false))
+            }
+        }
+        SourceState::NormalDir => {
+            if backup_exists {
+                return Err(format!(
+                    "{} is a normal folder while backup {} also exists; refusing to overwrite either",
+                    source, backup
+                ));
+            }
+            Ok((false, false))
+        }
+        SourceState::OtherReparse => {
+            if backup_exists {
+                return Err(format!(
+                    "{} is an unmanaged reparse point while backup {} exists; refusing to touch either",
+                    source, backup
+                ));
+            }
+            Ok((false, false))
+        }
+    }
+}
+
+pub fn apply_all(config: &Config) -> Outcome {
+    let mut outcome = Outcome::default();
+    for folder in &config.redirect_folders {
+        let result = (|| -> Result<(bool, bool), String> {
+            let source = validate_source(folder, config)?;
+            let target = target_path(config, &source)?;
+            let backup = backup_path(&source)?;
+            apply_path(&source, &target, &backup)
+        })();
+        match result {
+            Ok((changed, active)) => {
+                if changed {
+                    outcome.changed += 1;
+                }
+                if active {
+                    outcome.active += 1;
+                }
+            }
+            Err(error) => outcome.errors.push(format!("{folder}: {error}")),
+        }
+    }
+    outcome
+}
+
+pub fn restore_all(config: &Config) -> Outcome {
+    let mut outcome = Outcome::default();
+    for folder in &config.redirect_folders {
+        let result = (|| -> Result<(bool, bool), String> {
+            let source = normalize_redirect_folder(folder)?;
+            let target = target_path(config, &source)?;
+            let backup = backup_path(&source)?;
+            restore_path(&source, &target, &backup)
+        })();
+        match result {
+            Ok((changed, active)) => {
+                if changed {
+                    outcome.changed += 1;
+                }
+                if active {
+                    outcome.active += 1;
+                }
+            }
+            Err(error) => outcome.errors.push(format!("{folder}: {error}")),
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ramdisk-redirect-{name}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn junction_roundtrip_preserves_original_folder_and_restores_backup() {
+        let root = scratch("roundtrip");
+        let source_dir = root.join("source");
+        let target_dir = root.join("target");
+        let backup_dir = root.join("source.ramdisk-backup");
+        fs::create_dir(&source_dir).unwrap();
+        fs::write(source_dir.join("original.txt"), b"original").unwrap();
+        fs::create_dir(&target_dir).unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        let target = target_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+
+        let (changed, active) = apply_path(&source, &target, &backup).unwrap();
+        assert!(changed && active);
+        assert!(backup_dir.join("original.txt").is_file());
+        fs::write(source_dir.join("new.txt"), b"ram").unwrap();
+        assert!(target_dir.join("new.txt").is_file());
+        let (changed, active) = apply_path(&source, &target, &backup).unwrap();
+        assert!(!changed && active);
+
+        let (changed, active) = restore_path(&source, &target, &backup).unwrap();
+        assert!(changed && !active);
+        assert!(!is_reparse(&fs::symlink_metadata(&source_dir).unwrap()));
+        assert_eq!(fs::read(source_dir.join("original.txt")).unwrap(), b"original");
+        assert!(!source_dir.join("new.txt").exists());
+        assert!(!backup_dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_source_is_recreated_on_restore() {
+        let root = scratch("missing");
+        let source_dir = root.join("source");
+        let target_dir = root.join("target");
+        let backup_dir = root.join("source.ramdisk-backup");
+        fs::create_dir(&target_dir).unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        let target = target_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        let (changed, active) = apply_path(&source, &target, &backup).unwrap();
+        assert!(changed && active);
+        assert_eq!(read_junction_target(&source).unwrap().as_deref(), Some(target.as_str()));
+        let (changed, _) = restore_path(&source, &target, &backup).unwrap();
+        assert!(changed);
+        assert!(source_dir.is_dir() && !is_reparse(&fs::symlink_metadata(&source_dir).unwrap()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_lookup_maps_and_nested_redirects() {
+        let mut config = Config::default();
+        config.redirect_folders = vec![r"C:\Cache".into(), r"c:\cache\child".into()];
+        assert!(validate_config(&config).is_err());
+        let mut config = Config::default();
+        config.redirect_folders = vec![r"R:\Something".into()];
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn rejects_protected_locations_but_allows_cache_descendants() {
+        let config = Config::default();
+        assert!(validate_source(r"C:\Windows\System32", &config).is_err());
+        assert!(validate_source(r"C:\Program Files\SomeApp", &config).is_err());
+        assert!(validate_source(r"C:\ProgramData\SomeApp", &config).is_err());
+        let profile = runtime::profile_dir().unwrap();
+        let profile_text = profile.to_string_lossy().into_owned();
+        assert!(validate_source(&profile_text, &config).is_err());
+        assert!(validate_source(&profile.join("AppData").to_string_lossy(), &config).is_err());
+        assert!(validate_source(&profile.join("Documents").to_string_lossy(), &config).is_err());
+        let ok = profile.join("AppData").join("Local").join("Google").join("Chrome").join("User Data").join("Default").join("Cache");
+        assert!(validate_source(&ok.to_string_lossy(), &config).is_ok());
+    }
+
+    #[test]
+    fn backup_naming_is_deterministic_and_path_specific() {
+        let a = backup_path(r"C:\Work\Cache").unwrap();
+        let b = backup_path(r"c:\work\cache\").unwrap();
+        let c = backup_path(r"D:\Work\Cache").unwrap();
+        assert_eq!(a.to_lowercase(), b.to_lowercase());
+        assert_ne!(a.to_lowercase(), c.to_lowercase());
+    }
+}

@@ -107,6 +107,7 @@ pub fn install(backend: &Path) -> Result<()> {
         return Err(format!("Controller executable not found: {}", root_exe.display()).into());
     }
     let config = settings::load()?;
+    crate::redirects::validate_config(&config)?;
     if !backend.is_file() {
         return Err(format!("memefs not found: {}", backend.display()).into());
     }
@@ -186,6 +187,10 @@ pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
     }
     if Path::new(&root).try_exists()? {
         return Err(format!("{root} is still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive.").into());
+    }
+    let restored = crate::redirects::restore_all(config);
+    if !restored.is_ok() {
+        return Err(restored.describe_restore().into());
     }
     Ok(())
 }

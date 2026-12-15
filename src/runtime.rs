@@ -96,7 +96,7 @@ struct SecurityAttributes {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateDirectoryW(name: *const u16, attributes: *const SecurityAttributes) -> i32;
+    fn CreateDirectoryW(name: *const u16, attributes: *const c_void) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetVolumePathNameW(file: *const u16, volume: *mut u16, length: u32) -> i32;
     fn GetVolumeInformationW(
@@ -199,7 +199,7 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn reject_reparse_components(path: &Path) -> Result<()> {
+pub(crate) fn reject_reparse_components(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
@@ -223,23 +223,23 @@ fn reject_reparse_components(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_local_ntfs(path: &Path) -> Result<()> {
+pub(crate) fn ensure_local_ntfs(path: &Path) -> Result<()> {
     let text = path.to_string_lossy();
     if text.starts_with(r"\\") {
         return Err(format!(
-            "RAMDisk must be installed on a local NTFS drive: {}",
+            "Path must be on a local NTFS drive: {}",
             path.display()
         )
         .into());
     }
     let bytes = text.as_bytes();
     if bytes.len() < 3 || bytes[1] != b':' || bytes[2] != b'\\' {
-        return Err(format!("Installation path is not fully qualified: {}", path.display()).into());
+        return Err(format!("Path is not fully qualified: {}", path.display()).into());
     }
     let root = wide(OsStr::new(&text[..3]));
     if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
         return Err(format!(
-            "RAMDisk must be installed on a fixed local drive: {}",
+            "Path must be on a fixed local drive: {}",
             path.display()
         )
         .into());
@@ -275,7 +275,7 @@ fn ensure_local_ntfs(path: &Path) -> Result<()> {
     let name = String::from_utf16_lossy(&file_system[..len]);
     if !name.eq_ignore_ascii_case("NTFS") {
         return Err(format!(
-            "RAMDisk requires NTFS; {} uses {name}",
+            "NTFS is required; {} uses {name}",
             path.display()
         )
         .into());
@@ -344,14 +344,9 @@ pub fn installed_backend_candidate() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(""))
 }
 
-pub fn program_data() -> Result<PathBuf> {
+fn known_folder(d1: u32, d2: u16, d3: u16, d4: [u8; 8], name: &str) -> Result<PathBuf> {
     let mut raw = ptr::null_mut();
-    let id = Guid {
-        d1: 0x62ab5d82,
-        d2: 0xfdc1,
-        d3: 0x4dc3,
-        d4: [0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97],
-    };
+    let id = Guid { d1, d2, d3, d4 };
     let hr = unsafe { SHGetKnownFolderPath(&id, 0, ptr::null_mut(), &mut raw) };
     if hr < 0 || raw.is_null() {
         if !raw.is_null() {
@@ -359,7 +354,7 @@ pub fn program_data() -> Result<PathBuf> {
                 CoTaskMemFree(raw.cast());
             }
         }
-        return Err(format!("ProgramData lookup failed: HRESULT {hr:#x}").into());
+        return Err(format!("{name} lookup failed: HRESULT {hr:#x}").into());
     }
     let len = (0..).take_while(|&i| unsafe { *raw.add(i) != 0 }).count();
     let path = PathBuf::from(std::ffi::OsString::from_wide(unsafe {
@@ -369,6 +364,66 @@ pub fn program_data() -> Result<PathBuf> {
         CoTaskMemFree(raw.cast());
     }
     Ok(path)
+}
+
+pub fn program_data() -> Result<PathBuf> {
+    known_folder(
+        0x62ab5d82,
+        0xfdc1,
+        0x4dc3,
+        [0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97],
+        "ProgramData",
+    )
+}
+
+pub fn program_files() -> Result<PathBuf> {
+    known_folder(
+        0x905e63b6,
+        0xc1bf,
+        0x494e,
+        [0xb2, 0x9c, 0x65, 0xb7, 0x32, 0xd3, 0xd2, 0x1a],
+        "Program Files",
+    )
+}
+
+pub fn program_files_x86() -> Result<PathBuf> {
+    known_folder(
+        0x7c5a40ef,
+        0xa0fb,
+        0x4bfc,
+        [0x87, 0x4a, 0xc0, 0xf2, 0xe0, 0xb9, 0xfa, 0x8e],
+        "Program Files (x86)",
+    )
+}
+
+pub fn profile_dir() -> Result<PathBuf> {
+    known_folder(
+        0x5e6c858f,
+        0x0e22,
+        0x4760,
+        [0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73],
+        "User profile",
+    )
+}
+
+pub fn local_app_data() -> Result<PathBuf> {
+    known_folder(
+        0xf1b32785,
+        0x6fba,
+        0x4fcf,
+        [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
+        "Local AppData",
+    )
+}
+
+pub fn roaming_app_data() -> Result<PathBuf> {
+    known_folder(
+        0x3eb685db,
+        0x65f9,
+        0x4cf6,
+        [0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d],
+        "Roaming AppData",
+    )
 }
 
 fn is_allowed_runtime_entry(name: &str) -> bool {
@@ -674,7 +729,7 @@ fn create_protected_dir(path: &Path) -> Result<()> {
         inherit_handle: 0,
     };
     let name = wide(path.as_os_str());
-    if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+    if unsafe { CreateDirectoryW(name.as_ptr(), (&attributes as *const SecurityAttributes).cast()) } == 0 {
         return Err(format!("Could not create {}: {}", path.display(), io::Error::last_os_error()).into());
     }
     if let Err(error) = verify_security(path, AclPolicy::Strict { require_protected: true }) {

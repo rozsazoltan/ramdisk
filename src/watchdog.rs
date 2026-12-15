@@ -33,7 +33,12 @@ pub fn restore_with(ram_temp: &str) -> Result<()> {
 }
 pub fn restore() -> Result<()> {
     let config = crate::settings::load()?;
-    restore_with(&config.temp_dir())
+    restore_with(&config.temp_dir())?;
+    let restored = crate::redirects::restore_all(&config);
+    if !restored.is_ok() {
+        return Err(restored.describe_restore().into());
+    }
+    Ok(())
 }
 
 // Probe in an isolated child so a stalled file system cannot block the watchdog.
@@ -91,13 +96,18 @@ pub fn run() -> Result<()> {
         Ok(false) => log("Startup: no TEMP/TMP snapshot to restore"),
         Err(error) => log(&format!("Startup restore failed: {error}")),
     }
+    let redirect_startup = crate::redirects::restore_all(&config);
+    if !redirect_startup.is_ok() {
+        log(&format!("Startup folder restore failed: {}", redirect_startup.errors.join("; ")));
+    }
+    let mut pending_redirect_restore = !redirect_startup.is_ok();
     let result = match restored {
         Ok(_) => {
             let ssd = ssd_temp()?;
             // Keep this process independent of its inherited TEMP values.
             env::set_var("TEMP", &ssd);
             env::set_var("TMP", &ssd);
-            monitor(&config)
+            monitor(&config, &mut pending_redirect_restore)
         }
         Err(error) => Err(error),
     };
@@ -107,30 +117,94 @@ pub fn run() -> Result<()> {
         if let Err(fallback_error) = &fallback {
             log(&format!("Fallback failed: {fallback_error}"));
         }
+        let redirect_fallback = crate::redirects::restore_all(&config);
+        if !redirect_fallback.is_ok() {
+            log(&format!("Fallback folder restore failed: {}", redirect_fallback.errors.join("; ")));
+        }
         // Synchronous grace period allows the notification thread to open its window.
         let outcome = match fallback {
             Ok(true) => "Original Windows TEMP/TMP settings restored where values still contained the RAM disk path.",
             Ok(false) => "No saved TEMP/TMP settings were available; check whether values still point to the RAM disk.",
             Err(_) => "Fallback restore failed; TEMP/TMP may still point to the RAM disk. Check settings manually.",
         };
-        win::popup(config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}\nRestart affected apps to inherit current settings.")));
+        let redirect_note = if redirect_fallback.is_ok() {
+            ""
+        } else {
+            "\n\nSome redirected folders could not be restored; close programs using them and check watchdog.log."
+        };
+        win::popup(config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
         thread::sleep(Duration::from_secs(10));
     }
     result
 }
-fn monitor(config: &Config) -> Result<()> {
+fn report_redirect_error(message: &str, last_log: &mut Option<Instant>, notified: &mut bool) {
+    let now = Instant::now();
+    if last_log
+        .map(|time| now.duration_since(time) >= Duration::from_secs(60))
+        .unwrap_or(true)
+    {
+        log(message);
+        *last_log = Some(now);
+    }
+    if !*notified {
+        *notified = true;
+        win::popup_with_title(
+            "RAMDisk - Folder redirection",
+            format!("{message}\n\nClose programs using the folder. RAMDisk will keep retrying and log details to watchdog.log."),
+        );
+    }
+}
+fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let started = Instant::now();
     let ram_temp = config.temp_dir();
     let mut ram = false;
     let mut notified = false;
     let mut good = 0u32;
+    let mut redirects_applied = false;
+    let mut last_redirect_log: Option<Instant> = None;
+    let mut redirect_notified = false;
     loop {
         if healthy() {
             good = good.saturating_add(1);
+            if *pending_restore {
+                let out = crate::redirects::restore_all(config);
+                if out.is_ok() {
+                    *pending_restore = false;
+                    redirect_notified = false;
+                    if out.changed > 0 {
+                        log(&format!("Folder redirects restored: {} changed", out.changed));
+                    }
+                } else {
+                    report_redirect_error(
+                        &format!("Folder restore failed: {}", out.errors.join("; ")),
+                        &mut last_redirect_log,
+                        &mut redirect_notified,
+                    );
+                }
+            }
             if !ram && good >= 2 {
                 set_ram_temp(&ram_temp)?;
                 ram = true; notified = false;
                 log(&format!("RAM disk ready: {ram_temp}"));
+            }
+            if ram && !*pending_restore && !redirects_applied {
+                let out = crate::redirects::apply_all(config);
+                if out.is_ok() {
+                    redirects_applied = true;
+                    redirect_notified = false;
+                    if out.changed > 0 {
+                        log(&format!(
+                            "Folder redirects applied: {} active, {} changed",
+                            out.active, out.changed
+                        ));
+                    }
+                } else {
+                    report_redirect_error(
+                        &format!("Folder redirect failed: {}", out.errors.join("; ")),
+                        &mut last_redirect_log,
+                        &mut redirect_notified,
+                    );
+                }
             }
         } else {
             good = 0;
@@ -140,10 +214,30 @@ fn monitor(config: &Config) -> Result<()> {
                 ram = false;
                 log("Fallback: original Windows TEMP/TMP settings restored");
             }
+            let mut fallback_redirect_error = None;
+            if redirects_applied || *pending_restore {
+                let out = crate::redirects::restore_all(config);
+                if out.is_ok() {
+                    redirects_applied = false;
+                    *pending_restore = false;
+                    if out.changed > 0 {
+                        log(&format!("Fallback: restored {} redirected folders", out.changed));
+                    }
+                } else {
+                    redirects_applied = false;
+                    *pending_restore = true;
+                    let message = format!("Fallback folder restore failed: {}", out.errors.join("; "));
+                    report_redirect_error(&message, &mut last_redirect_log, &mut redirect_notified);
+                    fallback_redirect_error = Some(message);
+                }
+            }
             if !notified && (was_ram || started.elapsed() >= Duration::from_secs(30)) {
                 notified = true;
                 log("Fallback notification");
-                win::popup(config.fallback_text("RAM disk unavailable. Original Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings."));
+                let redirect_note = fallback_redirect_error
+                    .map(|error| format!("\n\n{error}"))
+                    .unwrap_or_default();
+                win::popup(config.fallback_text(&format!("RAM disk unavailable. Original Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings.{redirect_note}")));
             }
         }
         thread::sleep(Duration::from_secs(3));

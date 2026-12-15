@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Folder redirection: select arbitrary local folders in the new **Folders**
+  page and redirect them onto the RAM disk with directory junctions while it is
+  running. Existing contents move to a sibling backup and are restored on stop,
+  fallback, settings changes and uninstall; files written while active remain
+  on the RAM disk. The watchdog retries locked folders and reports failures.
+- `redirect_folders` configuration with validation for duplicates, nesting and
+  unsafe Windows locations, and mount creation of `R:\Folders`.
 - Setup menus for native MemFs file selection and local WinFsp MSI installation
   or removal.
 - Lightweight egui desktop interface launched by default when `ramdisk.exe` is
@@ -32,6 +39,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Validate the target drive and redirect folder paths before applying settings
+  stops existing tasks, and restore redirected folders during elevated cleanup
+  and manual `restore`.
 - Protect elevated helpers against untrusted source executables and mismatched
   over-the-shoulder Windows accounts, and copy the backend from a locked handle
   verified by SHA-256 with a size limit.

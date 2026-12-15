@@ -43,38 +43,66 @@ pub fn restore() -> Result<()> {
 
 // Probe in an isolated child so a stalled file system cannot block the watchdog.
 pub fn probe() -> Result<()> {
-    let config = crate::settings::load()?;
-    let age = fs::metadata(config.ready_file())?.modified()?.elapsed()?;
-    if age > Duration::from_secs(12) { return Err("Stale RAM disk heartbeat".into()); }
+    let config = crate::settings::load().map_err(|e| format!("Load probe settings: {e}"))?;
+    let age = fs::metadata(config.ready_file()).and_then(|m| m.modified())
+        .map_err(|e| format!("Read heartbeat {}: {e}", config.ready_file()))?
+        .elapsed().map_err(|e| format!("Heartbeat timestamp is in the future: {e}"))?;
+    if age > Duration::from_secs(12) {
+        return Err(format!("Stale RAM disk heartbeat: {} ms (limit 12000 ms)", age.as_millis()).into());
+    }
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let dir = Path::new(&config.temp_dir()).join(format!(".ramdisk-probe-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir)?;
+    fs::create_dir(&dir).map_err(|e| format!("Create probe directory in {}: {e}", config.temp_dir()))?;
     let result = (|| -> Result<()> {
         let file = dir.join("test.bin");
-        fs::write(&file, b"ramdisk")?;
-        if fs::read(&file)?.as_slice() != b"ramdisk" { return Err("Readback mismatch".into()); }
-        fs::rename(&file, dir.join("renamed.bin"))?;
-        fs::remove_file(dir.join("renamed.bin"))?;
-        fs::remove_dir(&dir)?;
+        fs::write(&file, b"ramdisk").map_err(|e| format!("Write probe file: {e}"))?;
+        if fs::read(&file).map_err(|e| format!("Read probe file: {e}"))?.as_slice() != b"ramdisk" {
+            return Err("Readback mismatch".into());
+        }
+        fs::rename(&file, dir.join("renamed.bin")).map_err(|e| format!("Rename probe file: {e}"))?;
+        fs::remove_file(dir.join("renamed.bin")).map_err(|e| format!("Delete probe file: {e}"))?;
+        fs::remove_dir(&dir).map_err(|e| format!("Delete probe directory: {e}"))?;
         Ok(())
     })();
     if result.is_err() { let _ = fs::remove_dir_all(&dir); }
     result
 }
-fn healthy() -> bool {
-    let result = (|| -> Result<bool> {
-        let job = win::Job::new()?;
-        let mut child = Command::new(env::current_exe()?).arg("probe")
-            .creation_flags(win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-        if let Err(error) = job.assign(&child) { let _ = child.kill(); return Err(error); }
-        let until = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(status) = child.try_wait()? { return Ok(status.success()); }
-            if Instant::now() >= until { let _ = child.kill(); return Ok(false); }
-            thread::sleep(Duration::from_millis(100));
+fn check_health() -> Result<()> {
+    let job = win::Job::new().map_err(|e| format!("Create probe job: {e}"))?;
+    let mut child = Command::new(env::current_exe()?).arg("probe")
+        .creation_flags(win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::piped()).spawn().map_err(|e| format!("Start probe: {e}"))?;
+    if let Err(error) = job.assign(&child) {
+        let _ = child.kill();
+        return Err(format!("Assign probe job: {error}").into());
+    }
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("Check probe status: {e}"))? {
+            if status.success() { return Ok(()); }
+            let output = child.wait_with_output()?;
+            return Err(probe_failure(&status.to_string(), &output.stderr).into());
         }
-    })();
-    result.unwrap_or(false)
+        if Instant::now() >= until {
+            let _ = child.kill();
+            return Err("RAM disk probe timed out after 3 seconds".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn probe_failure(status: &str, stderr: &[u8]) -> String {
+    let message = String::from_utf8_lossy(stderr);
+    let detail = message.trim().trim_start_matches("ramdisk: ").replace(['\r', '\n'], " ");
+    if detail.is_empty() { format!("Probe failed ({status})") }
+    else { format!("Probe failed ({status}): {detail}") }
+}
+
+#[test]
+fn probe_failure_preserves_operation_and_handles_silent_exit() {
+    assert_eq!(probe_failure("1", b"ramdisk: Rename probe file: denied (os error 5)\r\n"),
+        "Probe failed (1): Rename probe file: denied (os error 5)");
+    assert_eq!(probe_failure("2", b""), "Probe failed (2)");
 }
 fn load_config() -> Config {
     match crate::settings::load() {
@@ -164,7 +192,8 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let mut last_redirect_log: Option<Instant> = None;
     let mut redirect_notified = false;
     loop {
-        if healthy() {
+        let health = check_health();
+        if health.is_ok() {
             good = good.saturating_add(1);
             if *pending_restore {
                 let out = crate::redirects::restore_all(config);
@@ -206,9 +235,12 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                     );
                 }
             }
-        } else {
+        } else if let Err(reason) = health {
             good = 0;
-            let was_ram = ram;
+            let notify = !notified && (ram || started.elapsed() >= Duration::from_secs(30));
+            if notify {
+                log(&format!("Fallback reason: {reason}"));
+            }
             if ram {
                 restore_original(&ram_temp)?;
                 ram = false;
@@ -231,13 +263,13 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                     fallback_redirect_error = Some(message);
                 }
             }
-            if !notified && (was_ram || started.elapsed() >= Duration::from_secs(30)) {
+            if notify {
                 notified = true;
                 log("Fallback notification");
                 let redirect_note = fallback_redirect_error
                     .map(|error| format!("\n\n{error}"))
                     .unwrap_or_default();
-                win::popup(config.fallback_text(&format!("RAM disk unavailable. Original Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings.{redirect_note}")));
+                win::popup(config.fallback_text(&format!("RAM disk unavailable: {reason}\n\nOriginal Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings.{redirect_note}")));
             }
         }
         thread::sleep(Duration::from_secs(3));

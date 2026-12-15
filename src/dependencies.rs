@@ -24,6 +24,20 @@ pub fn manage_winfsp(path: Option<String>) -> std::result::Result<String, String
     run_winfsp_msi(path).map_err(|error| error.to_string())
 }
 
+fn require_drive_absent(root: &Path) -> Result<()> {
+    if root.try_exists()? {
+        return Err(format!("Stop RAMDisk before changing WinFsp. {} is still present.", root.display()).into());
+    }
+    Ok(())
+}
+
+#[test]
+fn dependency_changes_require_an_absent_drive_even_without_a_heartbeat() {
+    let root = std::env::temp_dir();
+    assert!(require_drive_absent(&root).is_err());
+    assert!(require_drive_absent(&root.join(format!("ramdisk-absent-{}", std::process::id()))).is_ok());
+}
+
 fn run_winfsp_msi(path: Option<String>) -> Result<String> {
     use crate::windows as win;
     const MSI_HASH: &str = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
@@ -49,6 +63,8 @@ fn run_winfsp_msi(path: Option<String>) -> Result<String> {
         }
         command.args(["/x", "{6C5B526B-1884-4388-B46B-5349A211BDD4}"]);
     }
+    // The disk may have started while the picker was open or the MSI was verified.
+    require_drive_absent(Path::new(&crate::settings::load()?.root()))?;
     match command.arg("/norestart").status()?.code() {
         Some(0) => Ok("Windows Installer completed.".into()),
         Some(1602) => Ok("Windows Installer cancelled.".into()),

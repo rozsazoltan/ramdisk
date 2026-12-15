@@ -20,9 +20,10 @@ All notable changes to this project will be documented in this file.
 - Store the controller, verified MemFs backend and manifest in the protected
   `runtime` folder inside the application folder instead of hardcoding
   `%ProgramFiles%\RAMDisk`, with manifest-checked repair of interrupted installs.
-- Make the Windows installer elevated per-machine with `%ProgramFiles%\RAMDisk`
-  as default and administrator-protected ACLs; reject unsafe custom folders and
-  unknown files instead of overwriting them.
+- Make the Windows installer elevated per-machine with a fixed
+  administrator-protected `%ProgramFiles%\RAMDisk` folder and ACLs; the install
+  location cannot be changed, and unsafe custom folders and unknown files are
+  rejected instead of overwritten.
 - Simplify Setup MemFs selection to a warning plus the `...` → `Browse...`
   menu, removing the editable path field and separate check button.
 - `install` without a path now uses the managed runtime backend or

@@ -12,8 +12,8 @@ Licensed under [AGPL-3.0-or-later](LICENSE).
 ## Windows installer and updates
 
 The [Windows preview installer](installer/README.md) packages the desktop app
-and CLI for all users and lets an administrator choose an administrator-protected
-application folder, defaulting to `%ProgramFiles%\RAMDisk`. Its Start menu
+and CLI for all users and installs them into the fixed administrator-protected
+`%ProgramFiles%\RAMDisk` folder. Its Start menu
 shortcut opens the GUI. It does not install WinFsp, MemFs Extended, or the
 background tasks. Selecting and installing dependency payloads inside setup is
 planned. Dependency versions change only with a RAMDisk release. The WinFsp
@@ -21,7 +21,7 @@ driver requires administrator approval.
 
 RAMDisk will check for its own updates, verify the release before applying it,
 and keep the previous version recoverable if the update fails. Updates must
-preserve the chosen application folder, settings, and original TEMP/TMP backup.
+preserve the application folder, settings, and original TEMP/TMP backup.
 Self-update is not yet available. The instructions below apply to the current
 source build and manual background task setup.
 

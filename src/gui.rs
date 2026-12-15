@@ -92,9 +92,46 @@ struct DependencyStatus {
     winfsp: std::result::Result<(), String>,
 }
 
-struct PendingWinFsp {
-    install: bool,
-    rx: Receiver<std::result::Result<String, String>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Start,
+    Stop,
+    Install,
+    Uninstall,
+    Apply,
+    WinFspInstall,
+    WinFspUninstall,
+}
+
+impl JobKind {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Start => "Starting RAM disk...",
+            Self::Stop => "Stopping RAM disk...",
+            Self::Install => "Installing RAM disk...",
+            Self::Uninstall => "Uninstalling tasks...",
+            Self::Apply => "Applying settings...",
+            Self::WinFspInstall => "Installing WinFsp...",
+            Self::WinFspUninstall => "Removing WinFsp...",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Start => "Start",
+            Self::Stop => "Stop",
+            Self::Install => "Installation",
+            Self::Uninstall => "Uninstallation",
+            Self::Apply => "Settings apply",
+            Self::WinFspInstall => "WinFsp installation",
+            Self::WinFspUninstall => "WinFsp removal",
+        }
+    }
+}
+
+struct PendingJob {
+    kind: JobKind,
+    rx: Receiver<Notice>,
 }
 
 pub struct App {
@@ -116,7 +153,7 @@ pub struct App {
     system_drive: Option<char>,
     status_rx: Option<Receiver<Status>>,
     deps_rx: Option<Receiver<DependencyStatus>>,
-    winfsp_job: Option<PendingWinFsp>,
+    job: Option<PendingJob>,
 }
 
 impl App {
@@ -147,7 +184,7 @@ impl App {
             system_drive: win::system_drive(),
             status_rx: None,
             deps_rx: None,
-            winfsp_job: None,
+            job: None,
         };
         app.refresh_async();
         app.check_dependencies_async();
@@ -155,7 +192,21 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.status_rx.is_some() || self.deps_rx.is_some() || self.winfsp_job.is_some()
+        self.status_rx.is_some() || self.deps_rx.is_some() || self.job.is_some()
+    }
+
+    fn spawn_job(&mut self, kind: JobKind, work: impl FnOnce() -> Notice + Send + 'static) {
+        if self.job.is_some() {
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(PendingJob { kind, rx });
+        self.notice = None;
+        thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
     }
 
     fn refresh_async(&mut self) {
@@ -187,7 +238,7 @@ impl App {
     }
 
     fn run_winfsp_action(&mut self, install: bool) {
-        if self.winfsp_job.is_some() {
+        if self.job.is_some() {
             return;
         }
         let msi = if install {
@@ -205,13 +256,21 @@ impl App {
         } else {
             None
         };
-        let ctx = self.ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        self.winfsp_job = Some(PendingWinFsp { install, rx });
-        self.notice = None;
-        thread::spawn(move || {
-            let _ = tx.send(dependencies::manage_winfsp(msi));
-            ctx.request_repaint();
+        let kind = if install {
+            JobKind::WinFspInstall
+        } else {
+            JobKind::WinFspUninstall
+        };
+        self.spawn_job(kind, move || match dependencies::manage_winfsp(msi) {
+            Ok(message) => {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("cancel") || lower.contains("restart") {
+                    Notice::info(message)
+                } else {
+                    Notice::success(message)
+                }
+            }
+            Err(error) => Notice::error(error),
         });
     }
 
@@ -256,31 +315,30 @@ impl App {
             _ => {}
         }
 
-        let winfsp_result = self.winfsp_job.as_ref().and_then(|job| match job.rx.try_recv() {
-            Ok(result) => Some((job.install, Some(result))),
+        let job_result = self.job.as_ref().and_then(|job| match job.rx.try_recv() {
+            Ok(notice) => Some((job.kind, Some(notice))),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some((job.install, None)),
+            Err(TryRecvError::Disconnected) => Some((job.kind, None)),
         });
-        if let Some((install, outcome)) = winfsp_result {
-            self.winfsp_job = None;
-            match outcome {
-                Some(Ok(message)) => {
-                    let lower = message.to_ascii_lowercase();
-                    self.notice = Some(if lower.contains("cancel") || lower.contains("restart") {
-                        Notice::info(message)
-                    } else {
-                        Notice::success(message)
-                    });
+        if let Some((kind, outcome)) = job_result {
+            self.job = None;
+            self.notice = Some(outcome.unwrap_or_else(|| {
+                Notice::error(format!("{} stopped unexpectedly.", kind.name()))
+            }));
+            match kind {
+                JobKind::Start | JobKind::Stop => self.refresh_async(),
+                JobKind::Install => {
+                    if let Ok(path) = tasks::managed_backend() {
+                        self.backend = path.to_string_lossy().into_owned();
+                    }
+                    self.check_dependencies_async();
+                    self.sync_from_disk();
                 }
-                Some(Err(error)) => self.notice = Some(Notice::error(error)),
-                None => {
-                    self.notice = Some(Notice::error(format!(
-                        "WinFsp {} stopped unexpectedly.",
-                        if install { "installation" } else { "removal" }
-                    )));
+                JobKind::Uninstall | JobKind::Apply => self.sync_from_disk(),
+                JobKind::WinFspInstall | JobKind::WinFspUninstall => {
+                    self.check_dependencies_async();
                 }
             }
-            self.check_dependencies_async();
         }
     }
 
@@ -302,60 +360,48 @@ impl App {
     }
 
     fn start_ramdisk(&mut self) {
-        match win::run_elevated(&["start"]) {
+        let config = self.saved.clone();
+        self.spawn_job(JobKind::Start, move || match win::run_elevated(&["start"]) {
             Ok(()) => {
-                let ready = wait_for(&self.saved, true);
-                self.refresh_async();
-                if ready {
-                    self.notice = Some(Notice::success(
+                if wait_for(&config, true) {
+                    Notice::success(
                         "RAM disk started. TEMP and TMP now point to the RAM disk.",
-                    ));
+                    )
                 } else {
-                    self.notice = Some(Notice::error(
+                    Notice::error(
                         "Start was requested, but the RAM disk did not become ready. Check dependencies and the watchdog log.",
-                    ));
+                    )
                 }
             }
-            Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-            }
-        }
+            Err(error) => Notice::error(error.to_string()),
+        });
     }
 
     fn stop_ramdisk(&mut self) {
         let old = self.saved.clone();
-        match win::run_elevated(&["stop"]) {
+        self.spawn_job(JobKind::Stop, move || match win::run_elevated(&["stop"]) {
             Ok(()) => {
-                let gone = wait_for(&old, false);
-                self.refresh_async();
-                if gone {
-                    self.notice = Some(Notice::success(
+                if wait_for(&old, false) {
+                    Notice::success(
                         "RAM disk stopped. Original TEMP and TMP settings are restored.",
-                    ));
+                    )
                 } else {
-                    self.notice = Some(Notice::error(
+                    Notice::error(
                         "Stop was requested, but the drive is still present. Check for a stale backend process.",
-                    ));
+                    )
                 }
             }
-            Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-            }
-        }
+            Err(error) => Notice::error(error.to_string()),
+        });
     }
 
     fn uninstall(&mut self) {
-        match win::run_elevated(&["uninstall"]) {
-            Ok(()) => {
-                self.notice = Some(Notice::success(
-                    "Tasks removed. Original TEMP and TMP settings were restored; runtime files remain in the protected application folder.",
-                ));
-                self.sync_from_disk();
-            }
-            Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-            }
-        }
+        self.spawn_job(JobKind::Uninstall, || match win::run_elevated(&["uninstall"]) {
+            Ok(()) => Notice::success(
+                "Tasks removed. Original TEMP and TMP settings were restored; runtime files remain in the protected application folder.",
+            ),
+            Err(error) => Notice::error(error.to_string()),
+        });
     }
 
     fn install(&mut self) {
@@ -366,27 +412,21 @@ impl App {
             ));
             return;
         }
-        match win::run_elevated(&["install", &backend]) {
-            Ok(()) => {
-                let ready = wait_for(&self.saved, true);
-                if let Ok(path) = tasks::managed_backend() {
-                    self.backend = path.to_string_lossy().into_owned();
+        let config = self.saved.clone();
+        self.spawn_job(JobKind::Install, move || {
+            match win::run_elevated(&["install", &backend]) {
+                Ok(()) => {
+                    if wait_for(&config, true) {
+                        Notice::success("RAMDisk installed and started.")
+                    } else {
+                        Notice::info(
+                            "RAMDisk installed. The RAM disk did not become ready yet; check Setup and Overview.",
+                        )
+                    }
                 }
-                self.check_dependencies_async();
-                self.notice = Some(if ready {
-                    Notice::success("RAMDisk installed and started.")
-                } else {
-                    Notice::info(
-                        "RAMDisk installed. The RAM disk did not become ready yet; check Setup and Overview.",
-                    )
-                });
-                self.sync_from_disk();
+                Err(error) => Notice::error(error.to_string()),
             }
-            Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-                self.sync_from_disk();
-            }
-        }
+        });
     }
 
     fn save_settings(&mut self) {
@@ -409,22 +449,18 @@ impl App {
         }
         let arg = path.to_string_lossy().into_owned();
         let had_tasks = self.installed;
-        let result = win::run_elevated(&["apply", &arg]);
-        let _ = fs::remove_file(&path);
-        match result {
-            Ok(()) => {
-                self.notice = Some(Notice::success(if had_tasks {
+        self.spawn_job(JobKind::Apply, move || {
+            let result = win::run_elevated(&["apply", &arg]);
+            let _ = fs::remove_file(&path);
+            match result {
+                Ok(()) => Notice::success(if had_tasks {
                     "Settings applied. Installed tasks were recreated in the stopped state; start the RAM disk to use the new settings."
                 } else {
                     "Settings saved."
-                }));
-                self.sync_from_disk();
+                }),
+                Err(error) => Notice::error(error.to_string()),
             }
-            Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-                self.sync_from_disk();
-            }
-        }
+        });
     }
 
     fn run_confirm(&mut self, action: Confirm) {
@@ -539,6 +575,24 @@ impl App {
             });
         });
         ui.add_space(16.0);
+        if let Some(job) = &self.job {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x27, 0x20, 0x1a))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x5b, 0x3d, 0x27)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(job.kind.status())
+                                .size(12.5)
+                                .color(ACCENT),
+                        );
+                    });
+                });
+            ui.add_space(12.0);
+        }
         if let Some(notice) = &self.notice {
             notice_banner(ui, notice);
             ui.add_space(12.0);
@@ -789,7 +843,7 @@ impl App {
         if busy {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Waiting for background checks to finish before saving.")
+                RichText::new("Waiting for the current background operation to finish before saving.")
                     .size(12.0)
                     .color(WARNING),
             );
@@ -962,7 +1016,7 @@ impl App {
         if busy {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Waiting for background checks to finish before saving.")
+                RichText::new("Waiting for the current background operation to finish before saving.")
                     .size(12.0)
                     .color(WARNING),
             );
@@ -990,7 +1044,11 @@ impl App {
         let busy = self.busy();
         let status_checking = self.status_rx.is_some();
         let deps_checking = self.deps_rx.is_some();
-        let winfsp_job = self.winfsp_job.as_ref().map(|job| job.install);
+        let winfsp_job = match self.job.as_ref().map(|job| job.kind) {
+            Some(JobKind::WinFspInstall) => Some(true),
+            Some(JobKind::WinFspUninstall) => Some(false),
+            _ => None,
+        };
         let winfsp_pending = if let Some(install) = winfsp_job {
             Some(if install { "Installing..." } else { "Removing..." })
         } else if deps_checking {
@@ -1170,8 +1228,8 @@ impl App {
                 }
                 if busy {
                     ui.label(
-                        RichText::new(if winfsp_job.is_some() {
-                            "Wait for the WinFsp operation to finish."
+                        RichText::new(if let Some(job) = &self.job {
+                            job.kind.status()
                         } else {
                             "Waiting for status and dependency checks to finish."
                         })
@@ -1285,6 +1343,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background();
+        if self.busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         egui::Panel::left("sidebar")
             .exact_size(232.0)
             .resizable(false)

@@ -91,8 +91,10 @@ open the GUI. The `gui` command does the same. The interface has four pages:
   you select locally. RAMDisk checks its SHA-256 first. Removing WinFsp
   affects other applications using the driver and removes the entire product.
 
-Privileged RAMDisk actions run the protected application controller elevated.
-On failure, the helper displays the error in a Windows dialog. Interrupted
+Privileged RAMDisk actions run in the background while the window stays
+responsive and shows a loading indicator; the protected application controller
+is executed elevated. On failure, the helper displays the error in a Windows
+dialog. Interrupted
 installations are repaired from managed files when you press **Repair RAMDisk**;
 unknown files are rejected rather than overwritten. The CLI remains available;
 run `ramdisk.exe --help` to list its commands. Changing TEMP/TMP affects new

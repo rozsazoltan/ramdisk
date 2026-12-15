@@ -1,8 +1,9 @@
 # Windows preview installer
 
 The setup requires administrator access and installs the desktop app and CLI
-for all users into an administrator-protected local NTFS folder. It defaults to
-`%ProgramFiles%\RAMDisk` and allows choosing another protected folder. A Start
+for all users into the fixed, administrator-protected `%ProgramFiles%\RAMDisk`
+folder. The installation folder cannot be changed because the protected runtime
+requires an administrator-protected location. A Start
 menu entry and uninstaller are included. The setup does not install WinFsp,
 MemFs Extended, or scheduled tasks, and it does not change `TEMP` or `TMP`.
 Use Setup inside the app to select the backend and install the protected

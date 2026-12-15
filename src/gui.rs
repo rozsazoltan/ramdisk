@@ -10,6 +10,7 @@ use ramdisk::config::{Config, MAX_FALLBACK_MESSAGE, MAX_RAM_GIB, MIN_RAM_GIB};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
@@ -73,9 +74,28 @@ impl Notice {
 enum Confirm {
     Stop,
     Uninstall,
+    WinFspUninstall,
+}
+
+struct Status {
+    installed: bool,
+    present: bool,
+    mounted: bool,
+    admin: bool,
+}
+
+struct DependencyStatus {
+    memfs: std::result::Result<(), String>,
+    winfsp: std::result::Result<(), String>,
+}
+
+struct PendingWinFsp {
+    install: bool,
+    rx: Receiver<std::result::Result<String, String>>,
 }
 
 pub struct App {
+    ctx: egui::Context,
     page: Page,
     saved: Config,
     draft: Config,
@@ -89,6 +109,9 @@ pub struct App {
     winfsp_check: std::result::Result<(), String>,
     admin: bool,
     system_drive: Option<char>,
+    status_rx: Option<Receiver<Status>>,
+    deps_rx: Option<Receiver<DependencyStatus>>,
+    winfsp_job: Option<PendingWinFsp>,
 }
 
 impl App {
@@ -99,6 +122,7 @@ impl App {
             .unwrap_or_default();
         let saved = settings::load().unwrap_or_else(|_| Config::default());
         let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
             page: Page::Overview,
             draft: saved.clone(),
             saved,
@@ -115,27 +139,141 @@ impl App {
                 .ok()
                 .and_then(|value| value.chars().next())
                 .map(|value| value.to_ascii_uppercase()),
+            status_rx: None,
+            deps_rx: None,
+            winfsp_job: None,
         };
-        app.refresh();
-        app.check_dependencies();
+        app.refresh_async();
+        app.check_dependencies_async();
         app
     }
 
-    fn refresh(&mut self) {
-        self.installed = tasks::tasks_exist().unwrap_or(false);
-        self.present = Path::new(&self.saved.root()).exists();
-        self.mounted = self.present && Path::new(&self.saved.ready_file()).is_file();
-        self.admin = win::is_admin();
+    fn busy(&self) -> bool {
+        self.status_rx.is_some() || self.deps_rx.is_some() || self.winfsp_job.is_some()
     }
 
-    fn check_dependencies(&mut self) {
-        let path = PathBuf::from(self.backend.trim());
-        self.memfs_check = if path.as_os_str().is_empty() {
-            Err("Enter the path to memefs-x64.exe".into())
+    fn refresh_async(&mut self) {
+        if self.status_rx.is_some() {
+            return;
+        }
+        let config = self.saved.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.status_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(read_status(&config));
+            ctx.request_repaint();
+        });
+    }
+
+    fn check_dependencies_async(&mut self) {
+        if self.deps_rx.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.deps_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(read_dependencies(&backend));
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_winfsp_action(&mut self, install: bool) {
+        if self.winfsp_job.is_some() {
+            return;
+        }
+        let msi = if install {
+            match win::pick_file(
+                "Select winfsp-2.2.26323.msi",
+                "WinFsp installer\0*.msi\0",
+            ) {
+                Ok(Some(path)) => Some(path),
+                Ok(None) => return,
+                Err(error) => {
+                    self.notice = Some(Notice::error(error.to_string()));
+                    return;
+                }
+            }
         } else {
-            dependencies::memfs_status(&path)
+            None
         };
-        self.winfsp_check = dependencies::winfsp_status();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.winfsp_job = Some(PendingWinFsp { install, rx });
+        self.notice = None;
+        thread::spawn(move || {
+            let _ = tx.send(dependencies::manage_winfsp(msi));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_background(&mut self) {
+        let status_result = self.status_rx.as_ref().map(|rx| match rx.try_recv() {
+            Ok(status) => Ok(Some(status)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(()),
+        });
+        match status_result {
+            Some(Ok(Some(status))) => {
+                self.status_rx = None;
+                self.installed = status.installed;
+                self.present = status.present;
+                self.mounted = status.mounted;
+                self.admin = status.admin;
+            }
+            Some(Err(())) => {
+                self.status_rx = None;
+                self.notice = Some(Notice::error("Status check stopped unexpectedly."));
+            }
+            _ => {}
+        }
+
+        let deps_result = self.deps_rx.as_ref().map(|rx| match rx.try_recv() {
+            Ok(result) => Ok(Some(result)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(()),
+        });
+        match deps_result {
+            Some(Ok(Some(result))) => {
+                self.deps_rx = None;
+                self.memfs_check = result.memfs;
+                self.winfsp_check = result.winfsp;
+            }
+            Some(Err(())) => {
+                self.deps_rx = None;
+                self.notice = Some(Notice::error("Dependency check stopped unexpectedly."));
+            }
+            _ => {}
+        }
+
+        let winfsp_result = self.winfsp_job.as_ref().and_then(|job| match job.rx.try_recv() {
+            Ok(result) => Some((job.install, Some(result))),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some((job.install, None)),
+        });
+        if let Some((install, outcome)) = winfsp_result {
+            self.winfsp_job = None;
+            match outcome {
+                Some(Ok(message)) => {
+                    let lower = message.to_ascii_lowercase();
+                    self.notice = Some(if lower.contains("cancel") || lower.contains("restart") {
+                        Notice::info(message)
+                    } else {
+                        Notice::success(message)
+                    });
+                }
+                Some(Err(error)) => self.notice = Some(Notice::error(error)),
+                None => {
+                    self.notice = Some(Notice::error(format!(
+                        "WinFsp {} stopped unexpectedly.",
+                        if install { "installation" } else { "removal" }
+                    )));
+                }
+            }
+            self.check_dependencies_async();
+        }
     }
 
     fn sync_from_disk(&mut self) {
@@ -148,18 +286,18 @@ impl App {
                 self.notice = Some(Notice::error(format!("Could not read settings: {error}")));
             }
         }
-        self.refresh();
+        self.refresh_async();
     }
 
     fn dependencies_ready(&self) -> bool {
-        self.memfs_check.is_ok() && self.winfsp_check.is_ok()
+        self.deps_rx.is_none() && self.memfs_check.is_ok() && self.winfsp_check.is_ok()
     }
 
     fn start_ramdisk(&mut self) {
         match win::run_elevated(&["start"]) {
             Ok(()) => {
                 let ready = wait_for(&self.saved, true);
-                self.refresh();
+                self.refresh_async();
                 if ready {
                     self.notice = Some(Notice::success(
                         "RAM disk started. TEMP and TMP now point to the RAM disk.",
@@ -181,7 +319,7 @@ impl App {
         match win::run_elevated(&["stop"]) {
             Ok(()) => {
                 let gone = wait_for(&old, false);
-                self.refresh();
+                self.refresh_async();
                 if gone {
                     self.notice = Some(Notice::success(
                         "RAM disk stopped. Original TEMP and TMP settings are restored.",
@@ -278,11 +416,14 @@ impl App {
         match action {
             Confirm::Stop => self.stop_ramdisk(),
             Confirm::Uninstall => self.uninstall(),
+            Confirm::WinFspUninstall => self.run_winfsp_action(false),
         }
     }
 
     fn state_label(&self) -> (&'static str, Color32) {
-        if !self.installed {
+        if self.status_rx.is_some() {
+            ("Checking...", ACCENT)
+        } else if !self.installed {
             ("Not set up", MUTED)
         } else if self.mounted {
             ("Running", SUCCESS)
@@ -393,8 +534,15 @@ impl App {
             "Overview",
             "Your RAM-backed temporary workspace on Windows.",
         );
+        let busy = self.busy();
+        let status_checking = self.status_rx.is_some();
         card(ui, |ui| {
-            let (title, description) = if !self.installed {
+            let (title, description) = if status_checking {
+                (
+                    "Checking status",
+                    "Reading the current RAM disk and task state...",
+                )
+            } else if !self.installed {
                 (
                     "Not set up yet",
                     "Install WinFsp and MemFs, then open Setup to install the RAM disk tasks.",
@@ -430,17 +578,17 @@ impl App {
             );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if secondary_button(ui, true, "Refresh").clicked() {
-                    self.refresh();
+                if secondary_button(ui, !busy, "Refresh").clicked() {
+                    self.refresh_async();
                     self.notice = None;
                 }
-                if primary_button(ui, self.installed && !self.present, "Start").clicked() {
+                if primary_button(ui, !busy && self.installed && !self.present, "Start").clicked() {
                     self.start_ramdisk();
                 }
-                if danger_button(ui, self.present, "Stop").clicked() {
+                if danger_button(ui, !busy && self.present, "Stop").clicked() {
                     self.confirm = Some(Confirm::Stop);
                 }
-                if secondary_button(ui, self.mounted, "Open folder").clicked() {
+                if secondary_button(ui, !busy && self.mounted, "Open folder").clicked() {
                     if let Err(error) = win::open_folder(&self.saved.temp_dir()) {
                         self.notice = Some(Notice::error(error.to_string()));
                     }
@@ -509,7 +657,7 @@ impl App {
                         ui.label(RichText::new(&self.saved.fallback_message).size(13.0).color(TEXT));
                     });
             }
-            if !self.installed {
+            if !status_checking && !self.installed {
                 ui.add_space(10.0);
                 if secondary_button(ui, true, "Open Setup").clicked() {
                     self.page = Page::Setup;
@@ -528,6 +676,7 @@ impl App {
         normalized.normalize();
         let validation = normalized.validate();
         let changed = normalized != self.saved;
+        let busy = self.busy();
         let mut save_clicked = false;
         let mut discard_clicked = false;
         card(ui, |ui| {
@@ -628,13 +777,21 @@ impl App {
             ui.add_space(12.0);
         }
         ui.horizontal(|ui| {
-            if primary_button(ui, validation.is_ok() && changed, "Save & apply").clicked() {
+            if primary_button(ui, !busy && validation.is_ok() && changed, "Save & apply").clicked() {
                 save_clicked = true;
             }
             if secondary_button(ui, changed, "Discard changes").clicked() {
                 discard_clicked = true;
             }
         });
+        if busy {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Waiting for background checks to finish before saving.")
+                    .size(12.0)
+                    .color(WARNING),
+            );
+        }
         if self.installed {
             ui.add_space(8.0);
             ui.label(
@@ -655,9 +812,26 @@ impl App {
 
     fn setup(&mut self, ui: &mut egui::Ui) {
         self.header(ui, "Setup", "Dependencies and Windows task integration.");
+        let busy = self.busy();
+        let status_checking = self.status_rx.is_some();
+        let deps_checking = self.deps_rx.is_some();
+        let winfsp_job = self.winfsp_job.as_ref().map(|job| job.install);
+        let winfsp_pending = if let Some(install) = winfsp_job {
+            Some(if install { "Installing..." } else { "Removing..." })
+        } else if deps_checking {
+            Some("Checking...")
+        } else {
+            None
+        };
+        let uninstall_winfsp_enabled =
+            !busy && self.winfsp_check.is_ok() && !self.installed && !self.present;
+        let installed = self.installed;
+        let present = self.present;
         let mut check_clicked = false;
         let mut install_clicked = false;
         let mut uninstall_clicked = false;
+        let mut pick_backend = false;
+        let mut winfsp_action: Option<bool> = None;
         card(ui, |ui| {
             section_title(ui, "Dependencies");
             ui.label(
@@ -668,24 +842,90 @@ impl App {
                 .color(MUTED),
             );
             ui.add_space(10.0);
-            dependency_row(ui, "WinFsp Core 2.2.26323.0", &self.winfsp_check);
-            dependency_row(ui, "MemFs Extended v3.5", &self.memfs_check);
+            dependency_row(
+                ui,
+                "WinFsp Core 2.2.26323.0",
+                winfsp_pending,
+                &self.winfsp_check,
+                |ui| {
+                    ui.set_min_width(220.0);
+                    ui.set_max_width(240.0);
+                    if menu_item(ui, !busy, "Install WinFsp...") {
+                        winfsp_action = Some(true);
+                        ui.close();
+                    }
+                    if menu_item(ui, uninstall_winfsp_enabled, "Uninstall WinFsp...") {
+                        winfsp_action = Some(false);
+                        ui.close();
+                    }
+                    if installed || present {
+                        ui.label(
+                            RichText::new(
+                                "Remove RAMDisk tasks and stop the drive before uninstalling WinFsp.",
+                            )
+                            .size(11.0)
+                            .color(WARNING),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(
+                            "WinFsp is a shared system driver; removing it affects other applications.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                },
+            );
+            dependency_row(
+                ui,
+                "MemFs Extended v3.5",
+                deps_checking.then_some("Checking..."),
+                &self.memfs_check,
+                |ui| {
+                    ui.set_min_width(220.0);
+                    ui.set_max_width(240.0);
+                    if menu_item(ui, !busy, "Select executable...") {
+                        pick_backend = true;
+                        ui.close();
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Choose memefs-x64.exe; the path field below shows the current file.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                },
+            );
             ui.add_space(10.0);
             field_label(ui, "MemFs backend path");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.backend)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(r"C:\Program Files\memefs\memefs-x64.exe")
-                    .margin(Margin::same(10)),
-            );
-            if let Err(error) = &self.memfs_check {
-                ui.label(RichText::new(error).size(11.5).color(ERROR));
-            }
-            if let Err(error) = &self.winfsp_check {
-                ui.label(RichText::new(error).size(11.5).color(ERROR));
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 112.0).max(160.0);
+                let response = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(&mut self.backend)
+                        .desired_width(width)
+                        .hint_text(r"C:\Program Files\memefs\memefs-x64.exe")
+                        .margin(Margin::same(10)),
+                );
+                if response.changed() {
+                    self.memfs_check =
+                        Err("Path changed. Run Check dependencies to verify the new file.".into());
+                }
+                if secondary_button(ui, !busy, "Browse...").clicked() {
+                    pick_backend = true;
+                }
+            });
+            if !deps_checking && winfsp_job.is_none() {
+                if let Err(error) = &self.memfs_check {
+                    ui.label(RichText::new(error).size(11.5).color(ERROR));
+                }
+                if let Err(error) = &self.winfsp_check {
+                    ui.label(RichText::new(error).size(11.5).color(ERROR));
+                }
             }
             ui.add_space(10.0);
-            if secondary_button(ui, true, "Check dependencies").clicked() {
+            if secondary_button(ui, !busy, "Check dependencies").clicked() {
                 check_clicked = true;
             }
         });
@@ -694,15 +934,14 @@ impl App {
             section_title(ui, "Installation");
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Status").size(13.0).color(MUTED));
-                pill(
-                    ui,
-                    if self.installed {
-                        "Installed"
-                    } else {
-                        "Not installed"
-                    },
-                    if self.installed { SUCCESS } else { MUTED },
-                );
+                let (label, color) = if status_checking {
+                    ("Checking...", ACCENT)
+                } else if self.installed {
+                    ("Installed", SUCCESS)
+                } else {
+                    ("Not installed", MUTED)
+                };
+                pill(ui, label, color);
             });
             ui.label(
                 RichText::new(format!(
@@ -724,7 +963,7 @@ impl App {
                     .color(MUTED),
                 );
                 ui.add_space(12.0);
-                if danger_button(ui, true, "Uninstall tasks").clicked() {
+                if danger_button(ui, !busy, "Uninstall tasks").clicked() {
                     uninstall_clicked = true;
                 }
             } else {
@@ -736,16 +975,23 @@ impl App {
                     .color(MUTED),
                 );
                 ui.add_space(12.0);
-                if primary_button(
-                    ui,
-                    self.dependencies_ready() && !self.backend.trim().is_empty(),
-                    "Install RAMDisk",
-                )
-                .clicked()
-                {
+                let can_install = !busy
+                    && self.dependencies_ready()
+                    && !self.backend.trim().is_empty();
+                if primary_button(ui, can_install, "Install RAMDisk").clicked() {
                     install_clicked = true;
                 }
-                if !self.dependencies_ready() {
+                if busy {
+                    ui.label(
+                        RichText::new(if winfsp_job.is_some() {
+                            "Wait for the WinFsp operation to finish."
+                        } else {
+                            "Waiting for status and dependency checks to finish."
+                        })
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                } else if !self.dependencies_ready() {
                     ui.label(
                         RichText::new("Resolve both dependency checks before installing.")
                             .size(12.0)
@@ -754,8 +1000,25 @@ impl App {
                 }
             }
         });
+        if pick_backend {
+            match win::pick_backend() {
+                Ok(Some(path)) => {
+                    self.backend = path;
+                    self.check_dependencies_async();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.notice = Some(Notice::error(error.to_string()));
+                }
+            }
+        }
+        match winfsp_action {
+            Some(true) => self.run_winfsp_action(true),
+            Some(false) => self.confirm = Some(Confirm::WinFspUninstall),
+            None => {}
+        }
         if check_clicked {
-            self.check_dependencies();
+            self.check_dependencies_async();
         }
         if install_clicked {
             self.install();
@@ -780,7 +1043,13 @@ impl App {
                 "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Installed files remain in Program Files.",
                 "Uninstall",
             ),
+            Confirm::WinFspUninstall => (
+                "Uninstall WinFsp?",
+                "WinFsp is a shared system driver. Uninstalling removes it for every application on this PC. Remove RAMDisk tasks and stop the mounted drive first. Continue?",
+                "Uninstall WinFsp",
+            ),
         };
+        let enabled = !self.busy();
         let mut choice: Option<Confirm> = None;
         let mut cancel = false;
         let mut open = true;
@@ -801,7 +1070,7 @@ impl App {
                 ui.label(RichText::new(message).size(13.0).color(TEXT));
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(ui, true, action).clicked() {
+                    if danger_button(ui, enabled, action).clicked() {
                         choice = Some(confirm);
                     }
                     if secondary_button(ui, true, "Cancel").clicked() {
@@ -830,6 +1099,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_background();
         egui::Panel::left("sidebar")
             .exact_size(232.0)
             .resizable(false)
@@ -937,6 +1207,30 @@ fn configure_style(ctx: &egui::Context) {
     });
 }
 
+fn read_status(config: &Config) -> Status {
+    let installed = tasks::tasks_exist().unwrap_or(false);
+    let present = Path::new(&config.root()).exists();
+    Status {
+        installed,
+        present,
+        mounted: present && Path::new(&config.ready_file()).is_file(),
+        admin: win::is_admin(),
+    }
+}
+
+fn read_dependencies(backend: &str) -> DependencyStatus {
+    let path = PathBuf::from(backend.trim());
+    let memfs = if path.as_os_str().is_empty() {
+        Err("Enter the path to memefs-x64.exe".into())
+    } else {
+        dependencies::memfs_status(&path)
+    };
+    DependencyStatus {
+        memfs,
+        winfsp: dependencies::winfsp_status(),
+    }
+}
+
 fn wait_for(config: &Config, want_mounted: bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1025,14 +1319,36 @@ fn notice_banner(ui: &mut egui::Ui, notice: &Notice) {
         });
 }
 
-fn dependency_row(ui: &mut egui::Ui, name: &str, result: &std::result::Result<(), String>) {
+fn dependency_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    pending: Option<&str>,
+    result: &std::result::Result<(), String>,
+    menu: impl FnOnce(&mut egui::Ui),
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).size(13.0).color(TEXT));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match result {
-            Ok(()) => pill(ui, "Ready", SUCCESS),
-            Err(_) => pill(ui, "Missing or mismatch", ERROR),
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.menu_button(RichText::new("...").size(14.0).color(TEXT), menu);
+            if let Some(label) = pending {
+                pill(ui, label, ACCENT);
+            } else {
+                match result {
+                    Ok(()) => pill(ui, "Ready", SUCCESS),
+                    Err(_) => pill(ui, "Missing or mismatch", ERROR),
+                }
+            }
         });
     });
+}
+
+fn menu_item(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(13.0).color(TEXT))
+            .min_size(Vec2::new(220.0, 28.0)),
+    )
+    .clicked()
 }
 
 fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {

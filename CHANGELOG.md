@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Setup menus for native MemFs file selection and local WinFsp MSI installation
+  or removal.
 - Lightweight egui desktop interface launched by default when `ramdisk.exe` is
   started without arguments, with Overview, Settings and Setup pages that
   perform privileged actions through UAC-elevated CLI helpers.
@@ -22,6 +24,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Avoid creating a console for GUI launches and enable Windows clipboard support.
+- Show elevated helper errors, verify the backend before task creation and
+  write Task Scheduler XML as UTF-16LE with a byte order mark.
 - Validate the target drive before applying settings stops existing tasks.
 - Preserve the original user `TEMP` and `TMP` registry values and restore them
   on fallback or watchdog recovery without overwriting later user edits.

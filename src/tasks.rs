@@ -19,18 +19,20 @@ fn create_tasks(config: &Config) -> Result<()> {
     if !exe.is_file() { return Err(format!("Installed executable not found: {}", exe.display()).into()); }
     let mount_xml = dir.join("mount-task.xml");
     let watch_xml = dir.join("watch-task.xml");
-    fs::write(&mount_xml, task_xml(&exe, &sid, true, config.autostart))?;
-    fs::write(&watch_xml, task_xml(&exe, &sid, false, config.autostart))?;
-    let result = (|| -> Result<()> {
-        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", MOUNT_TASK, "/XML"]).arg(&mount_xml).args(["/RU", "SYSTEM"]))?;
-        win::checked(win::system_tool("schtasks.exe")?.args(["/Create", "/TN", WATCH_TASK, "/XML"]).arg(&watch_xml))?;
-        Ok(())
-    })();
-    if let Err(error) = result {
+    for (path, mount) in [(&mount_xml, true), (&watch_xml, false)] {
+        let xml = task_xml(&exe, &sid, mount, config.autostart);
+        let bytes: Vec<u8> = std::iter::once(0xfeff).chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes).collect();
+        fs::write(path, bytes)?;
+    }
+    let mut scheduler = win::system_tool("schtasks.exe")?;
+    let mut watcher = win::system_tool("schtasks.exe")?;
+    win::checked(scheduler.args(["/Create", "/TN", MOUNT_TASK, "/XML"]).arg(&mount_xml).args(["/RU", "SYSTEM"]))?;
+    if let Err(error) = win::checked(watcher.args(["/Create", "/TN", WATCH_TASK, "/XML"]).arg(&watch_xml)) {
+        // Only roll back the task created by this invocation.
         task_end(MOUNT_TASK);
-        let _ = sch(&["/Delete", "/TN", MOUNT_TASK, "/F"]);
-        task_end(WATCH_TASK);
-        let _ = sch(&["/Delete", "/TN", WATCH_TASK, "/F"]);
+        sch(&["/Delete", "/TN", MOUNT_TASK, "/F"])
+            .map_err(|cleanup| format!("{error}; mount task cleanup failed: {cleanup}"))?;
         return Err(error);
     }
     Ok(())
@@ -51,21 +53,23 @@ pub fn install(backend: &Path) -> Result<()> {
     if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted. Stop previous tasks first.").into()); }
     if tasks_exist()? { return Err("Old RAMDisk tasks exist. Remove them with ramdisk uninstall before installing.".into()); }
     let dir = install_dir()?;
-    if dir.exists() { return Err(format!("Installation directory already exists: {}. Inspect and remove it manually before reinstalling.", dir.display()).into()); }
+    if dir.try_exists()? { return Err(format!("Possible incomplete installation: {} already exists. Inspect the folder and scheduled tasks before retrying. No files replaced.", dir.display()).into()); }
+    crate::dependencies::winfsp_status()?;
+    crate::dependencies::memfs_status(backend)?;
     fs::create_dir(&dir)?;
     // Restrict writes to SYSTEM and Administrators. Users can run the monitor.
     win::checked(win::system_tool("icacls.exe")?.arg(&dir).args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", &format!("*{sid}:(OI)(CI)RX")]))?;
     let exe = dir.join("ramdisk.exe");
     fs::copy(env::current_exe()?, &exe)?;
     fs::copy(backend, dir.join("memefs-x64.exe"))?;
+    crate::dependencies::memfs_status(&dir.join("memefs-x64.exe"))?;
     settings::save(&config)?;
     let result = (|| -> Result<()> {
         create_tasks(&config)?;
         start()
     })();
     if let Err(error) = result {
-        eprintln!("Installation incomplete: {error}. Run ramdisk uninstall before retrying.");
-        return Err(error);
+        return Err(format!("Installation incomplete: {error}\nInspect both tasks and {} before retrying.", dir.display()).into());
     }
     println!("Installed for SID {sid}: {}", dir.display());
     Ok(())

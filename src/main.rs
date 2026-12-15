@@ -1,4 +1,5 @@
 #![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -18,20 +19,28 @@ mod gui;
 
 #[cfg(windows)]
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("ramdisk: {error}");
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let helper = args.first().is_some_and(|arg| arg == "--gui-helper");
+    if helper {
+        args.remove(0);
+    } else if !args.is_empty() && args[0] != "gui" {
+        windows::attach_console();
+    }
+    if let Err(error) = run(args) {
+        if helper {
+            windows::message_box("RAMDisk operation failed", &error.to_string());
+        } else {
+            eprintln!("ramdisk: {error}");
+        }
         std::process::exit(1);
     }
 }
 
 #[cfg(windows)]
-fn run() -> windows::Result<()> {
+fn run(args: Vec<String>) -> windows::Result<()> {
     use ramdisk::cli::{parse, Command};
-    use std::env;
-    let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args) {
         Ok(Command::Gui) => {
-            windows::detach_console();
             if let Err(error) = gui::run() {
                 windows::message_box("RAMDisk", &format!("RAMDisk could not start: {error}"));
             }

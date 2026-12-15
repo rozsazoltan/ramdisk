@@ -11,6 +11,45 @@ use std::{
 const MEMFS_SHA256: &str = "2d5648993457ae981480ec990c6ab89f55ea8c89c20bc64a3c1bda2450b893da";
 const WINFSP_VERSION: (u16, u16, u16, u16) = (2, 2, 26323, 0);
 
+pub fn manage_winfsp(path: Option<String>) -> std::result::Result<String, String> {
+    run_winfsp_msi(path).map_err(|error| error.to_string())
+}
+
+fn run_winfsp_msi(path: Option<String>) -> Result<String> {
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use crate::windows as win;
+    const MSI_HASH: &str = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
+    let mut command = win::system_tool("msiexec.exe")?;
+    let mut package;
+    if let Some(path) = path {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("msi")) {
+            return Err("Select an MSI file using an absolute path.".into());
+        }
+        // Deny writes and deletion while Windows Installer reads the verified MSI.
+        package = fs::File::options().read(true).share_mode(1).open(&path)?;
+        let mut bytes = Vec::new();
+        (&mut package).take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if sha256(&bytes)? != MSI_HASH {
+            return Err("Expected the official winfsp-2.2.26323.msi (SHA-256 mismatch).".into());
+        }
+        command.arg("/i").arg(path).arg("ADDLOCAL=F.Main,F.User");
+    } else {
+        winfsp_status()?;
+        if crate::tasks::tasks_exist()? {
+            return Err("Remove RAMDisk tasks before removing WinFsp.".into());
+        }
+        command.args(["/x", "{6C5B526B-1884-4388-B46B-5349A211BDD4}"]);
+    }
+    match command.arg("/norestart").status()?.code() {
+        Some(0) => Ok("Windows Installer completed.".into()),
+        Some(1602) => Ok("Windows Installer cancelled.".into()),
+        Some(3010) => Ok("Restart Windows to finish the WinFsp change.".into()),
+        Some(code) => Err(format!("Windows Installer failed (exit code {code}).").into()),
+        None => Err("Windows Installer stopped unexpectedly.".into()),
+    }
+}
+
 #[link(name = "shell32")]
 extern "system" {
     fn SHGetKnownFolderPath(

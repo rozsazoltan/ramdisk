@@ -59,6 +59,10 @@ pub fn probe() -> Result<()> {
         if fs::read(&file).map_err(|e| format!("Read probe file: {e}"))?.as_slice() != b"ramdisk" {
             return Err("Readback mismatch".into());
         }
+        // Only the watchdog requests progress. A missing signal keeps the short deadline.
+        if env::var_os("RAMDISK_PROBE_PROGRESS").is_some() {
+            let _ = std::io::stdout().write_all(b"1\n");
+        }
         fs::rename(&file, dir.join("renamed.bin")).map_err(|e| format!("Rename probe file: {e}"))?;
         fs::remove_file(dir.join("renamed.bin")).map_err(|e| format!("Delete probe file: {e}"))?;
         fs::remove_dir(&dir).map_err(|e| format!("Delete probe directory: {e}"))?;
@@ -67,25 +71,73 @@ pub fn probe() -> Result<()> {
     if result.is_err() { let _ = fs::remove_dir_all(&dir); }
     result
 }
+fn readback_completed(pipe: &std::process::ChildStdout) -> bool {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(pipe: *mut c_void, buffer: *mut u8, size: u32,
+            read: *mut u32, available: *mut u32, remaining: *mut u32) -> i32;
+    }
+    let mut marker = 0u8;
+    let mut read = 0;
+    // Never block the watchdog waiting for a stuck probe to report progress.
+    let ok = unsafe {
+        PeekNamedPipe(pipe.as_raw_handle(), &mut marker, 1, &mut read, null_mut(), null_mut())
+    };
+    ok != 0 && read == 1 && marker == b'1'
+}
+
+fn probe_limit(readback: bool) -> Duration {
+    Duration::from_secs(if readback { 5 } else { 3 })
+}
+
+#[test]
+#[ignore = "requires a running RAM disk and a built release controller"]
+fn live_probe_reports_readback_without_consuming_the_marker() {
+    let exe = env::var_os("RAMDISK_TEST_CONTROLLER").unwrap();
+    let mut child = Command::new(exe).arg("probe")
+        .env("RAMDISK_PROBE_PROGRESS", "1").stdout(Stdio::piped()).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    let pipe = child.stdout.as_ref().unwrap();
+    assert!(readback_completed(pipe));
+    assert!(readback_completed(pipe));
+}
+
+#[test]
+fn only_verified_readback_extends_the_probe_deadline() {
+    assert_eq!(probe_limit(false), Duration::from_secs(3));
+    assert_eq!(probe_limit(true), Duration::from_secs(5));
+}
+
 fn check_health() -> Result<()> {
     let job = win::Job::new().map_err(|e| format!("Create probe job: {e}"))?;
     let mut child = Command::new(env::current_exe()?).arg("probe")
-        .creation_flags(win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null())
+        .env("RAMDISK_PROBE_PROGRESS", "1")
+        .creation_flags(win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped())
         .stderr(Stdio::piped()).spawn().map_err(|e| format!("Start probe: {e}"))?;
     if let Err(error) = job.assign(&child) {
         let _ = child.kill();
         return Err(format!("Assign probe job: {error}").into());
     }
-    let until = Instant::now() + Duration::from_secs(3);
+    let started = Instant::now();
+    let mut readback = false;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("Check probe status: {e}"))? {
             if status.success() { return Ok(()); }
             let output = child.wait_with_output()?;
             return Err(probe_failure(&status.to_string(), &output.stderr).into());
         }
-        if Instant::now() >= until {
+        let elapsed = started.elapsed();
+        if elapsed >= probe_limit(false) && !readback {
+            readback = child.stdout.as_ref().is_some_and(readback_completed);
+        }
+        if elapsed >= probe_limit(readback) {
             let _ = child.kill();
-            return Err("RAM disk probe timed out after 3 seconds".into());
+            return Err(if readback {
+                "RAM disk probe timed out after 5 seconds during rename or cleanup after successful readback"
+            } else {
+                "RAM disk probe timed out after 3 seconds before confirming readback"
+            }.into());
         }
         thread::sleep(Duration::from_millis(100));
     }

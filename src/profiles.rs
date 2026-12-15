@@ -7,6 +7,9 @@ pub struct Profile {
     pub label: &'static str,
     pub path: String,
     pub size: String,
+    bytes: u64,
+    measuring: bool,
+    incomplete: bool,
     pub mbx: bool,
 }
 
@@ -109,6 +112,9 @@ fn scan_candidates(candidates: Vec<Candidate>, tx: Sender<Profile>) {
             label: candidate.label,
             path: candidate.path.to_string_lossy().into_owned(),
             size: "Calculating...".to_owned(),
+            bytes: 0,
+            measuring: true,
+            incomplete: false,
             mbx: candidate.mbx,
         };
         if tx.send(profile.clone()).is_err() {
@@ -123,6 +129,9 @@ fn scan_candidates(candidates: Vec<Candidate>, tx: Sender<Profile>) {
         };
         let size = format_size(bytes);
         let mut complete = profile;
+        complete.bytes = bytes;
+        complete.measuring = false;
+        complete.incomplete = incomplete;
         complete.size = if incomplete { format!("~{size}") } else { size };
         if tx.send(complete).is_err() {
             return;
@@ -162,6 +171,7 @@ fn directory_size(root: &Path, profile: &Profile, tx: &Sender<Profile>) -> Optio
             entries_seen += 1;
             if entries_seen % UPDATE_EVERY_ENTRIES == 0 {
                 let mut update = profile.clone();
+                update.bytes = bytes;
                 update.size = format_size(bytes);
                 if tx.send(update).is_err() {
                     return None;
@@ -233,6 +243,32 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+pub fn selection_summary(profiles: &[Profile], selected: &[String]) -> String {
+    let mut count = 0;
+    let mut bytes = 0u64;
+    let mut measuring = false;
+    let mut incomplete = false;
+    for profile in profiles {
+        if selected
+            .iter()
+            .any(|path| path.eq_ignore_ascii_case(&profile.path))
+        {
+            count += 1;
+            bytes = bytes.saturating_add(profile.bytes);
+            measuring |= profile.measuring;
+            incomplete |= profile.incomplete;
+        }
+    }
+    let size = format_size(bytes);
+    if measuring {
+        format!("Selected: {count} · {size} so far (calculating...)")
+    } else if incomplete {
+        format!("Selected: {count} · ~{size} (partial)")
+    } else {
+        format!("Selected: {count} · {size}")
     }
 }
 
@@ -414,6 +450,34 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selection_counts_only_checked_profiles_and_sums_before_rounding() {
+        let mut a = Profile {
+            label: "A",
+            path: "A".into(),
+            size: "512 B".into(),
+            mbx: false,
+            bytes: 512,
+            measuring: false,
+            incomplete: false,
+        };
+        let b = Profile {
+            path: "B".into(),
+            ..a.clone()
+        };
+        let selected = vec!["a".into(), "B".into(), "manual".into()];
+        assert_eq!(
+            selection_summary(&[a.clone(), b], &selected),
+            "Selected: 2 · 1.0 KiB"
+        );
+        assert_eq!(selection_summary(&[a.clone()], &[]), "Selected: 0 · 0 B");
+        a.measuring = true;
+        assert!(selection_summary(&[a.clone()], &selected).contains("calculating"));
+        a.measuring = false;
+        a.incomplete = true;
+        assert!(selection_summary(&[a], &selected).contains("partial"));
     }
 
     #[test]

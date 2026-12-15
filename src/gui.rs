@@ -154,6 +154,8 @@ pub struct App {
     status_rx: Option<Receiver<Status>>,
     deps_rx: Option<Receiver<DependencyStatus>>,
     job: Option<PendingJob>,
+    profiles: Vec<crate::profiles::Profile>,
+    profiles_rx: Option<Receiver<crate::profiles::Profile>>,
 }
 
 impl App {
@@ -185,6 +187,8 @@ impl App {
             status_rx: None,
             deps_rx: None,
             job: None,
+            profiles: Vec::new(),
+            profiles_rx: None,
         };
         app.refresh_async();
         app.check_dependencies_async();
@@ -237,6 +241,20 @@ impl App {
         });
     }
 
+    fn scan_profiles(&mut self) {
+        if self.profiles_rx.is_some() {
+            return;
+        }
+        self.profiles.clear();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.profiles_rx = Some(rx);
+        thread::spawn(move || {
+            crate::profiles::scan(tx);
+            ctx.request_repaint();
+        });
+    }
+
     fn run_winfsp_action(&mut self, install: bool) {
         if self.job.is_some() {
             return;
@@ -275,6 +293,34 @@ impl App {
     }
 
     fn poll_background(&mut self) {
+        let mut scanned_profiles = Vec::new();
+        let mut profiles_done = false;
+        if let Some(rx) = &self.profiles_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(profile) => scanned_profiles.push(profile),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        profiles_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for profile in scanned_profiles {
+            if let Some(existing) = self
+                .profiles
+                .iter_mut()
+                .find(|existing| existing.path.eq_ignore_ascii_case(&profile.path))
+            {
+                *existing = profile;
+            } else {
+                self.profiles.push(profile);
+            }
+        }
+        if profiles_done {
+            self.profiles_rx = None;
+        }
         let status_result = self.status_rx.as_ref().map(|rx| match rx.try_recv() {
             Ok(status) => Ok(Some(status)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -538,6 +584,9 @@ impl App {
                 .min_size(Vec2::new(ui.available_width(), 34.0));
             if ui.add(button).clicked() {
                 self.page = page;
+                if page == Page::Folders {
+                    self.scan_profiles();
+                }
             }
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
@@ -807,6 +856,81 @@ impl App {
             ui.add_space(4.0);
             if secondary_button(ui, !busy, "Add folder...").clicked() {
                 add_clicked = true;
+            }
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "Cache profiles");
+                if secondary_button(ui, self.profiles_rx.is_none(), "Refresh").clicked() {
+                    self.scan_profiles();
+                }
+            });
+            ui.label(
+                RichText::new("Optional application caches. RAM contents are volatile and disappear when the RAM disk stops or Windows restarts.")
+                    .size(13.0)
+                    .color(MUTED),
+            );
+            if self.profiles_rx.is_some() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Scanning profiles...")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                self.ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            for profile in &self.profiles {
+                let selected = self
+                    .draft
+                    .redirect_folders
+                    .iter()
+                    .any(|folder| folder.eq_ignore_ascii_case(&profile.path));
+                let mut enabled = selected;
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        if enabled {
+                            let result = (|| -> std::result::Result<Config, String> {
+                                let mut candidate = self.draft.clone();
+                                candidate.normalize();
+                                let source = crate::redirects::validate_pick(
+                                    &profile.path,
+                                    &candidate,
+                                )?;
+                                candidate.redirect_folders.push(source);
+                                crate::redirects::validate_config(&candidate)?;
+                                Ok(candidate)
+                            })();
+                            match result {
+                                Ok(candidate) => self.draft = candidate,
+                                Err(error) => self.notice = Some(Notice::error(error)),
+                            }
+                        } else {
+                            self.draft
+                                .redirect_folders
+                                .retain(|folder| !folder.eq_ignore_ascii_case(&profile.path));
+                        }
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(profile.label).size(13.0).color(TEXT));
+                        ui.label(
+                            RichText::new(format!("{} · {}", profile.size, profile.path))
+                                .size(11.5)
+                                .monospace()
+                                .color(MUTED),
+                        );
+                    });
+                });
+                if profile.mbx {
+                    ui.label(
+                        RichText::new(
+                            "MBX: cache may need rebuilding and can use substantial RAM capacity.",
+                        )
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                }
             }
         });
         ui.add_space(14.0);

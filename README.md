@@ -139,8 +139,15 @@ By default the controller mounts global `R:` with an 8 GiB configured limit and 
 
 ## Folder redirection
 
-Open **Folders** in the GUI, choose **Add folder...** and select an existing
-folder with the native Windows picker. Save and apply; the next time the RAM
+Open **Folders** to select detected cache folders or use **Add folder...**
+for a custom path. RAMDisk looks for MBX targets and incremental data,
+OpenCode's npm cache, npm-cache, Helium's default profile (Cache, Code Cache,
+GPUCache), and VS Code (Cache, CachedData) in their standard user locations.
+Detection does not enable redirects. Sizes are estimates, not limits on future
+writes. MBX builds can fill the RAM disk and may need to rebuild lost artifacts.
+Keep MBX targets on disk if you need the resulting binaries after shutdown.
+
+Save and apply; the next time the RAM
 disk starts, the watchdog replaces each selected folder with a directory
 junction into `R:\Folders`. The original folder is first renamed to a sibling
 backup named `<folder>.ramdisk-backup-<hash>`, so its contents stay on disk. If

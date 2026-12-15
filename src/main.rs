@@ -19,6 +19,8 @@ mod runtime;
 #[cfg(windows)]
 mod redirects;
 #[cfg(windows)]
+mod profiles;
+#[cfg(windows)]
 mod gui;
 
 #[cfg(windows)]

@@ -34,9 +34,10 @@ pub fn run(sid: &str) -> Result<()> {
     }
     fs::write(&ready, b"ready")?;
     win::checked(win::system_tool("icacls.exe")?.arg(&ready).args(["/grant:r", &format!("*{sid}:(R)")]))?;
+    let stats = crate::statistics::start(root);
     loop {
         if let Some(status) = child.try_wait()? { return Err(format!("memefs exited: {status}").into()); }
-        fs::write(&ready, b"ready")?;
+        fs::write(&ready, crate::statistics::heartbeat(&stats))?;
         thread::sleep(Duration::from_secs(2));
     }
 }

@@ -174,8 +174,17 @@ pub fn start() -> Result<()> {
 
 pub fn stop() -> Result<()> {
     win::require_admin()?;
+    let config = settings::load().ok();
+    let session = config.as_ref().and_then(crate::statistics::snapshot);
     // Leave the user watchdog running so it detects the loss and notifies.
     sch(&["/End", "/TN", MOUNT_TASK])?;
+    if let Some(session) = session {
+        println!("{}", session.summary());
+        if config.is_some_and(|c| c.statistics_csv) {
+            crate::statistics::append_csv(session)
+                .map_err(|e| format!("Stop requested, but statistics.csv could not be updated: {e}"))?;
+        }
+    }
     Ok(())
 }
 

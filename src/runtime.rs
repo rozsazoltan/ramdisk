@@ -68,7 +68,8 @@ const RUNTIME_ENTRIES: [&str; 10] = [
     "mount-task.xml",
     "watch-task.xml",
 ];
-const APP_ENTRIES: [&str; 11] = [
+const APP_ENTRIES: [&str; 12] = [
+    "statistics.csv",
     "ramdisk.exe",
     "ramdisk.ico",
     "unins000.exe",

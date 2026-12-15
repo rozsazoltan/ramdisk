@@ -25,6 +25,7 @@ pub struct Config {
     pub temp_folder: String,
     pub ram_gib: u32,
     pub autostart: bool,
+    pub statistics_csv: bool,
     pub fallback_message: String,
     pub redirect_folders: Vec<String>,
 }
@@ -36,6 +37,7 @@ impl Default for Config {
             temp_folder: DEFAULT_FOLDER.to_string(),
             ram_gib: DEFAULT_RAM_GIB,
             autostart: true,
+            statistics_csv: false,
             fallback_message: String::new(),
             redirect_folders: Vec::new(),
         }

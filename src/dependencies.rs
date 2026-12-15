@@ -14,7 +14,10 @@ use std::{
 
 pub(crate) const MEMFS_SHA256: &str =
     "2d5648993457ae981480ec990c6ab89f55ea8c89c20bc64a3c1bda2450b893da";
+pub(crate) const WINFSP_DLL_SHA256: &str =
+    "91d033a687cfa43504c2a8d399e241929f754856668842ded8815fad2e3b00d7";
 const MEMFS_MAX_SIZE: u64 = 64 * 1024 * 1024;
+const WINFSP_DLL_MAX_SIZE: u64 = 32 * 1024 * 1024;
 const WINFSP_VERSION: (u16, u16, u16, u16) = (2, 2, 26323, 0);
 
 pub fn manage_winfsp(path: Option<String>) -> std::result::Result<String, String> {
@@ -349,7 +352,12 @@ fn report(name: &str, result: Result<()>) -> bool {
     }
 }
 
-pub(crate) fn read_memfs_verified(path: &Path) -> std::result::Result<Vec<u8>, String> {
+fn read_verified(
+    path: &Path,
+    expected: &str,
+    max_size: u64,
+    kind: &str,
+) -> std::result::Result<Vec<u8>, String> {
     let name = || path.display().to_string();
     let file = fs::OpenOptions::new()
         .read(true)
@@ -360,33 +368,49 @@ pub(crate) fn read_memfs_verified(path: &Path) -> std::result::Result<Vec<u8>, S
         .metadata()
         .map_err(|error| format!("{}: {error}", name()))?
         .len();
-    if size > MEMFS_MAX_SIZE {
+    if size > max_size {
         return Err(format!(
-            "{}: file is too large for MemFs Extended (maximum {} MiB)",
+            "{}: file is too large for {kind} (maximum {} MiB)",
             name(),
-            MEMFS_MAX_SIZE / (1024 * 1024)
+            max_size / (1024 * 1024)
         ));
     }
     let mut bytes = Vec::with_capacity(size as usize);
     let mut handle = file;
     (&mut handle)
-        .take(MEMFS_MAX_SIZE + 1)
+        .take(max_size + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", name()))?;
-    if bytes.len() as u64 > MEMFS_MAX_SIZE {
+    if bytes.len() as u64 > max_size {
         return Err(format!(
-            "{}: file is too large for MemFs Extended (maximum {} MiB)",
+            "{}: file is too large for {kind} (maximum {} MiB)",
             name(),
-            MEMFS_MAX_SIZE / (1024 * 1024)
+            max_size / (1024 * 1024)
         ));
     }
     let actual = sha256(&bytes).map_err(|error| error.to_string())?;
-    if actual != MEMFS_SHA256 {
-        return Err(format!(
-            "SHA-256 {actual}; expected {MEMFS_SHA256}"
-        ));
+    if actual != expected {
+        return Err(format!("SHA-256 {actual}; expected {expected}"));
     }
     Ok(bytes)
+}
+
+pub(crate) fn read_memfs_verified(path: &Path) -> std::result::Result<Vec<u8>, String> {
+    read_verified(path, MEMFS_SHA256, MEMFS_MAX_SIZE, "MemFs Extended")
+}
+
+pub(crate) fn read_winfsp_dll_verified() -> std::result::Result<Vec<u8>, String> {
+    let dir = winfsp_dir().map_err(|error| error.to_string())?;
+    read_verified(
+        &dir.join("bin").join("winfsp-x64.dll"),
+        WINFSP_DLL_SHA256,
+        WINFSP_DLL_MAX_SIZE,
+        "WinFsp",
+    )
+}
+
+pub(crate) fn winfsp_dll_status(path: &Path) -> std::result::Result<(), String> {
+    read_verified(path, WINFSP_DLL_SHA256, WINFSP_DLL_MAX_SIZE, "WinFsp").map(|_| ())
 }
 
 pub fn memfs_status(path: &Path) -> std::result::Result<(), String> {

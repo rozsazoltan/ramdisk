@@ -81,8 +81,9 @@ open the GUI. The `gui` command does the same. The interface has four pages:
 - **Setup** checks the pinned WinFsp and MemFs dependencies and installs or
   removes the Windows tasks after UAC approval. If MemFs is missing, a warning
   tells you to select `memefs-x64.exe` from the menu beside MemFs. RAMDisk copies
-  the verified executable, the controller and a manifest into the protected
-  `runtime` folder inside the application folder. The WinFsp menu opens Windows
+  the verified executable, the verified WinFsp user-mode DLL, the controller and
+  a manifest into the protected `runtime` folder inside the application folder.
+  The WinFsp menu opens Windows
   Installer for the
   [pinned MSI](https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi)
   you select locally. RAMDisk checks its SHA-256 first. Removing WinFsp
@@ -128,7 +129,7 @@ upstream installer default. Pass another path when the backend lives elsewhere:
 .\target\release\ramdisk.exe install "D:\tools\memefs\memefs-x64.exe"
 ```
 
-Installation copies the controller and backend into the protected `runtime` folder inside the application folder (`%ProgramFiles%\RAMDisk\runtime` for the default installer), protects the application and `%ProgramData%\RAMDisk` permissions, then registers and starts both tasks. The application folder must be on local NTFS with administrator-protected ancestors and no reparse points; unknown files are rejected. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable verified by SHA-256. Interrupted installations can be repaired by running the same command or Setup again. Source builds outside an installed protected folder refuse privileged installation and elevation.
+Installation copies the controller, backend and the installed WinFsp `winfsp-x64.dll` (MemFs loads it from its own folder) into the protected `runtime` folder inside the application folder (`%ProgramFiles%\RAMDisk\runtime` for the default installer), protects the application and `%ProgramData%\RAMDisk` permissions, then registers and starts both tasks. The application folder must be on local NTFS with administrator-protected ancestors and no reparse points; unknown files are rejected. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable verified by SHA-256, and the copied WinFsp DLL is verified by version and SHA-256. Interrupted installations can be repaired by running the same command or Setup again. Source builds outside an installed protected folder refuse privileged installation and elevation.
 
 By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp` and `R:\Folders`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP and Folders. This does not guarantee compatibility with all installers.
 

@@ -121,6 +121,7 @@ pub fn install(backend: &Path) -> Result<()> {
     runtime::validate_runtime_dir(&app_dir)?;
     crate::dependencies::winfsp_status()?;
     let backend_bytes = crate::dependencies::read_memfs_verified(backend)?;
+    let winfsp_dll = crate::dependencies::read_winfsp_dll_verified()?;
     let exe_bytes = fs::read(&root_exe)?;
 
     if tasks_exist()? {
@@ -133,6 +134,7 @@ pub fn install(backend: &Path) -> Result<()> {
     runtime::write_runtime_manifest(&app_dir)?;
     runtime::write_runtime_exe(&app_dir, &exe_bytes)?;
     runtime::write_runtime_backend(&app_dir, &backend_bytes)?;
+    runtime::write_runtime_winfsp_dll(&app_dir, &winfsp_dll)?;
     settings::save(&config)?;
     let result = (|| -> Result<()> {
         create_tasks(&config)?;

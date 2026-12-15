@@ -31,7 +31,6 @@ pub fn run(sid: &str) -> Result<()> {
     for dir in [&temp, &folders] {
         fs::create_dir(dir)?;
         win::checked(win::system_tool("icacls.exe")?.arg(dir).args(["/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
-        win::checked(win::system_tool("icacls.exe")?.arg(dir).args(["/setowner", &format!("*{sid}")]))?;
     }
     fs::write(&ready, b"ready")?;
     win::checked(win::system_tool("icacls.exe")?.arg(&ready).args(["/grant:r", &format!("*{sid}:(R)")]))?;

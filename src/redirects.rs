@@ -396,6 +396,13 @@ fn backup_ready(backup: &str) -> Result<bool, String> {
 }
 
 fn ensure_target(target: &str) -> Result<bool, String> {
+    // The mount creates Folders. The watchdog cannot create children at the drive root.
+    let parent = Path::new(target).parent().ok_or("Missing RAM folder parent")?;
+    let meta = fs::symlink_metadata(parent)
+        .map_err(|error| format!("Cannot inspect target parent {}: {error}", parent.display()))?;
+    if is_reparse(&meta) || !meta.is_dir() {
+        return Err(format!("Expected a regular RAM folder at {}", parent.display()));
+    }
     match fs::symlink_metadata(target) {
         Ok(meta) => {
             if is_reparse(&meta) || !meta.is_dir() {
@@ -405,11 +412,6 @@ fn ensure_target(target: &str) -> Result<bool, String> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Cannot inspect target {target}: {error}")),
-    }
-    if let Some(parent) = Path::new(target).parent() {
-        if let Err(error) = fs::create_dir_all(parent) {
-            return Err(format!("Cannot create target parent {}: {error}", parent.display()));
-        }
     }
     fs::create_dir(target).map_err(|error| format!("Cannot create target {target}: {error}"))?;
     Ok(true)
@@ -423,7 +425,8 @@ fn apply_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), 
     if is_reparse(&parent_meta) || !parent_meta.is_dir() {
         return Err(format!("Parent folder must be a regular folder: {}", parent.display()));
     }
-    runtime::ensure_local_ntfs(Path::new(source)).map_err(|e| e.to_string())?;
+    // An active junction resolves to the RAM volume, not the volume hosting the link.
+    runtime::ensure_local_ntfs(parent).map_err(|e| e.to_string())?;
     runtime::reject_reparse_components(parent).map_err(|e| e.to_string())?;
     match state {
         SourceState::Junction(actual) => {
@@ -589,12 +592,24 @@ mod tests {
     #[test]
     fn junction_roundtrip_preserves_original_folder_and_restores_backup() {
         let root = scratch("roundtrip");
+        junction_roundtrip(&root, &root.join("target"));
+    }
+
+    #[test]
+    #[ignore = "requires a mounted R: RAM disk with a protected root"]
+    fn live_ram_folder_roundtrip() {
+        let root = scratch("live");
+        let target = Path::new(r"R:\Folders").join(root.file_name().unwrap());
+        assert!(!target.try_exists().unwrap());
+        junction_roundtrip(&root, &target);
+        fs::remove_dir(&target).unwrap();
+    }
+
+    fn junction_roundtrip(root: &Path, target_dir: &Path) {
         let source_dir = root.join("source");
-        let target_dir = root.join("target");
         let backup_dir = root.join("source.ramdisk-backup");
         fs::create_dir(&source_dir).unwrap();
         fs::write(source_dir.join("original.txt"), b"original").unwrap();
-        fs::create_dir(&target_dir).unwrap();
         let source = source_dir.to_string_lossy().into_owned();
         let target = target_dir.to_string_lossy().into_owned();
         let backup = backup_dir.to_string_lossy().into_owned();
@@ -604,6 +619,7 @@ mod tests {
         assert!(backup_dir.join("original.txt").is_file());
         fs::write(source_dir.join("new.txt"), b"ram").unwrap();
         assert!(target_dir.join("new.txt").is_file());
+        fs::remove_file(target_dir.join("new.txt")).unwrap();
         let (changed, active) = apply_path(&source, &target, &backup).unwrap();
         assert!(!changed && active);
 

@@ -42,6 +42,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Pass the drive-letter mount point (`R:`) to MemFs instead of `\\.\R:`, fixing
+  mount failures after the bundled WinFsp DLL loads.
+- Run GUI Start, Stop, Repair/Install, Uninstall, Save & apply and WinFsp
+  actions in background threads with a loading indicator instead of freezing
+  the window, and detect protected SYSTEM tasks from a standard user session.
 - Copy the verified WinFsp user-mode DLL into the protected runtime folder so
   MemFs can load it and start instead of crashing with `0xc06d007e`.
 - Validate the target drive and redirect folder paths before applying settings

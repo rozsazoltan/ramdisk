@@ -194,7 +194,7 @@ impl Config {
     }
 
     pub fn mount_point(&self) -> String {
-        format!(r"\\.\{}:", self.drive_letter)
+        format!("{}:", self.drive_letter)
     }
 
     pub fn ram_bytes(&self) -> u64 {
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(config.root(), "R:\\");
         assert_eq!(config.temp_dir(), r"R:\Temp");
         assert_eq!(config.ready_file(), r"R:\.ramdisk-ready");
-        assert_eq!(config.mount_point(), r"\\.\R:");
+        assert_eq!(config.mount_point(), "R:");
         assert_eq!(config.ram_bytes(), 8 * 1024 * 1024 * 1024);
         assert!(config.autostart);
     }
@@ -270,7 +270,7 @@ mod tests {
         };
         config.validate().unwrap();
         assert_eq!(config.temp_dir(), r"Q:\Scratch");
-        assert_eq!(config.mount_point(), r"\\.\Q:");
+        assert_eq!(config.mount_point(), "Q:");
         assert_eq!(config.ram_bytes(), 12 * 1024 * 1024 * 1024);
         assert_eq!(config.fallback_text("Fallback"), "Fallback\n\nCheck IT.");
     }

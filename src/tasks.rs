@@ -19,11 +19,23 @@ fn sch(args: &[&str]) -> Result<Output> {
     win::checked(win::system_tool("schtasks.exe")?.args(args))
 }
 fn exists(name: &str) -> Result<bool> {
-    Ok(win::system_tool("schtasks.exe")?
+    if win::system_tool("schtasks.exe")?
         .args(["/Query", "/TN", name])
         .output()?
         .status
-        .success())
+        .success()
+    {
+        return Ok(true);
+    }
+    // A SYSTEM-owned task can deny schtasks queries to standard users while
+    // its task file remains present.
+    let path = win::windows_directory()?.join("System32").join("Tasks").join(name);
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(true),
+        Err(_) => Ok(false),
+    }
 }
 fn task_end(name: &str) {
     let _ = sch(&["/End", "/TN", name]);

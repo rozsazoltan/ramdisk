@@ -127,10 +127,14 @@ fn quote_argument(argument: &str) -> String {
 }
 // Runs the installed controller elevated with UAC and waits for it to finish.
 pub fn run_elevated(args: &[&str]) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::runtime::verify_controller_for_elevation()?;
+    let expected_sid = user_sid()?;
+    if expected_sid == "S-1-5-18" {
+        return Err("Run this command as the interactive user, not SYSTEM".into());
+    }
     let file = wide(&exe.to_string_lossy());
     let parameters = args.iter().map(|arg| quote_argument(arg)).collect::<Vec<_>>().join(" ");
-    let params = wide(&format!("--gui-helper {parameters}"));
+    let params = wide(&format!("--gui-helper {expected_sid} {parameters}"));
     let verb = wide("runas");
     let mut info: ShellExecuteInfoW = unsafe { mem::zeroed() };
     info.cb_size = mem::size_of::<ShellExecuteInfoW>() as u32;
@@ -175,6 +179,12 @@ pub fn require_admin() -> Result<()> {
     if !is_admin() { return Err("Run from an elevated terminal".into()); }
     Ok(())
 }
+pub fn system_drive() -> Option<char> {
+    let mut buffer = [0u16; 32768];
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() { return None; }
+    String::from_utf16(&buffer[..len]).ok()?.chars().next().map(|c| c.to_ascii_uppercase())
+}
 pub fn system_tool(name: &str) -> Result<Command> {
     let mut buffer = [0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
@@ -200,6 +210,15 @@ pub fn user_sid() -> Result<String> {
 }
 pub fn require_user() -> Result<()> {
     if user_sid()? == "S-1-5-18" { return Err("Run this command as the interactive user, not SYSTEM".into()); }
+    Ok(())
+}
+pub fn verify_elevated_user(expected: &str) -> Result<()> {
+    if !valid_sid(expected) || expected == "S-1-5-18" {
+        return Err("Invalid elevated helper identity".into());
+    }
+    if user_sid()? != expected {
+        return Err("Elevation uses a different Windows account. Start the action again from your own desktop session.".into());
+    }
     Ok(())
 }
 pub fn broadcast_environment() {

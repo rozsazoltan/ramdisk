@@ -3,12 +3,18 @@ use ramdisk::version::decode_fixed_version;
 use std::{
     ffi::{c_void, OsStr},
     fs,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    io::Read,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     ptr,
 };
 
-const MEMFS_SHA256: &str = "2d5648993457ae981480ec990c6ab89f55ea8c89c20bc64a3c1bda2450b893da";
+pub(crate) const MEMFS_SHA256: &str =
+    "2d5648993457ae981480ec990c6ab89f55ea8c89c20bc64a3c1bda2450b893da";
+const MEMFS_MAX_SIZE: u64 = 64 * 1024 * 1024;
 const WINFSP_VERSION: (u16, u16, u16, u16) = (2, 2, 26323, 0);
 
 pub fn manage_winfsp(path: Option<String>) -> std::result::Result<String, String> {
@@ -16,7 +22,6 @@ pub fn manage_winfsp(path: Option<String>) -> std::result::Result<String, String
 }
 
 fn run_winfsp_msi(path: Option<String>) -> Result<String> {
-    use std::{io::Read, os::windows::fs::OpenOptionsExt};
     use crate::windows as win;
     const MSI_HASH: &str = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
     let mut command = win::system_tool("msiexec.exe")?;
@@ -134,7 +139,8 @@ struct Guid {
     d3: u16,
     d4: [u8; 8],
 }
-pub fn default_backend() -> Result<PathBuf> {
+
+fn program_files() -> Result<PathBuf> {
     let mut raw = ptr::null_mut();
     let id = Guid {
         d1: 0x905e63b6,
@@ -158,7 +164,15 @@ pub fn default_backend() -> Result<PathBuf> {
     unsafe {
         CoTaskMemFree(raw.cast());
     }
-    Ok(backend_in(Path::new(&base)))
+    Ok(PathBuf::from(base))
+}
+
+pub fn default_backend() -> Result<PathBuf> {
+    let managed = crate::runtime::installed_backend_candidate();
+    if !managed.as_os_str().is_empty() && managed.is_file() {
+        return Ok(managed);
+    }
+    Ok(backend_in(&program_files()?))
 }
 
 fn backend_in(program_files: &Path) -> PathBuf {
@@ -335,17 +349,48 @@ fn report(name: &str, result: Result<()>) -> bool {
     }
 }
 
-pub fn memfs_status(path: &Path) -> std::result::Result<(), String> {
-    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+pub(crate) fn read_memfs_verified(path: &Path) -> std::result::Result<Vec<u8>, String> {
+    let name = || path.display().to_string();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // deny writes/deletes while the verified bytes are copied
+        .open(path)
+        .map_err(|error| format!("{}: {error}", name()))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", name()))?
+        .len();
+    if size > MEMFS_MAX_SIZE {
+        return Err(format!(
+            "{}: file is too large for MemFs Extended (maximum {} MiB)",
+            name(),
+            MEMFS_MAX_SIZE / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut handle = file;
+    (&mut handle)
+        .take(MEMFS_MAX_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", name()))?;
+    if bytes.len() as u64 > MEMFS_MAX_SIZE {
+        return Err(format!(
+            "{}: file is too large for MemFs Extended (maximum {} MiB)",
+            name(),
+            MEMFS_MAX_SIZE / (1024 * 1024)
+        ));
+    }
     let actual = sha256(&bytes).map_err(|error| error.to_string())?;
     if actual != MEMFS_SHA256 {
         return Err(format!(
-            "SHA-256 mismatch (got {}; expected {})",
-            &actual[..12],
-            &MEMFS_SHA256[..12]
+            "SHA-256 {actual}; expected {MEMFS_SHA256}"
         ));
     }
-    Ok(())
+    Ok(bytes)
+}
+
+pub fn memfs_status(path: &Path) -> std::result::Result<(), String> {
+    read_memfs_verified(path).map(|_| ())
 }
 
 pub fn winfsp_status() -> std::result::Result<(), String> {
@@ -372,14 +417,7 @@ pub fn check(path: Option<&Path>) -> Result<()> {
         .unwrap_or_else(default_backend);
     let backend_ok = report(
         "MemFs Extended v3.5",
-        backend.and_then(|p| {
-            let bytes = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let actual = sha256(&bytes)?;
-            if actual != MEMFS_SHA256 {
-                return Err(format!("SHA-256 {actual}; expected {MEMFS_SHA256}").into());
-            }
-            Ok(())
-        }),
+        backend.and_then(|p| read_memfs_verified(&p).map(|_| ()).map_err(Into::into)),
     );
     let host_ok = report(
         "WinFsp x64 2.2.26323.0",
@@ -431,5 +469,23 @@ mod tests {
             sha256(b"abc").unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn memfs_verification_rejects_wrong_hash() {
+        let path = std::env::temp_dir().join(format!(
+            "ramdisk-memfs-test-{}-{}.exe",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, b"not memfs").unwrap();
+        let result = read_memfs_verified(&path);
+        let _ = fs::remove_file(&path);
+        let error = result.unwrap_err();
+        assert!(error.starts_with("SHA-256 "));
+        assert!(error.contains("; expected "));
     }
 }

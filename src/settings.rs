@@ -1,43 +1,34 @@
-use crate::{tasks, windows as win};
+use crate::{runtime, tasks, windows as win};
 use ramdisk::config::Config;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
-pub fn data_dir() -> PathBuf {
-    PathBuf::from(env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()))
-        .join("RAMDisk")
+pub fn data_dir() -> win::Result<PathBuf> {
+    Ok(runtime::program_data()?.join("RAMDisk"))
 }
 
-pub fn config_path() -> PathBuf {
-    data_dir().join("config.json")
+pub fn config_path() -> win::Result<PathBuf> {
+    Ok(data_dir()?.join("config.json"))
 }
 
 pub fn load() -> win::Result<Config> {
-    Ok(Config::load(&config_path())?)
+    let path = config_path()?;
+    if path.try_exists()? {
+        runtime::verify_existing_file(&path, false)?;
+    }
+    Ok(Config::load(&path)?)
 }
 
 pub fn save(config: &Config) -> win::Result<()> {
-    let dir = data_dir();
-    if !dir.exists() {
-        fs::create_dir_all(&dir)?;
-        win::checked(win::system_tool("icacls.exe")?.arg(&dir).args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-32-545:(OI)(CI)RX",
-        ]))?;
-    }
-    Ok(config.save(&config_path())?)
+    let dir = data_dir()?;
+    runtime::ensure_protected_dir(&dir)?;
+    let path = config_path()?;
+    config.save(&path)?;
+    runtime::protect_existing_file(&path)?;
+    Ok(())
 }
 
 fn system_drive() -> Option<char> {
-    env::var("SystemDrive")
-        .ok()
-        .and_then(|value| value.chars().next())
-        .map(|value| value.to_ascii_uppercase())
+    win::system_drive()
 }
 
 fn ensure_drive_free(config: &Config) -> win::Result<()> {
@@ -63,6 +54,7 @@ pub fn print() -> win::Result<()> {
 // Privileged helper invoked by the GUI with a config file from the user's profile.
 pub fn apply_file(incoming: &Path) -> win::Result<()> {
     win::require_admin()?;
+    win::require_user()?;
     if !incoming.is_file() {
         return Err("Settings file not found".into());
     }

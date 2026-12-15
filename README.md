@@ -12,11 +12,12 @@ Licensed under [AGPL-3.0-or-later](LICENSE).
 ## Windows installer and updates
 
 The [Windows preview installer](installer/README.md) packages the desktop app
-and CLI for the current user and lets them choose the application folder. Its
-Start menu shortcut opens the GUI. It does not install WinFsp, MemFs Extended,
-or the background tasks. Selecting and installing dependency payloads inside
-setup is planned. Dependency versions change only with a RAMDisk release. The
-WinFsp driver requires administrator approval.
+and CLI for all users and lets an administrator choose an administrator-protected
+application folder, defaulting to `%ProgramFiles%\RAMDisk`. Its Start menu
+shortcut opens the GUI. It does not install WinFsp, MemFs Extended, or the
+background tasks. Selecting and installing dependency payloads inside setup is
+planned. Dependency versions change only with a RAMDisk release. The WinFsp
+driver requires administrator approval.
 
 RAMDisk will check for its own updates, verify the release before applying it,
 and keep the previous version recoverable if the update fails. Updates must
@@ -76,19 +77,21 @@ open the GUI. The `gui` command does the same. The interface has three pages:
   extra fallback message. Saving stops and recreates installed tasks in the
   stopped state and applies the settings after a UAC prompt.
 - **Setup** checks the pinned WinFsp and MemFs dependencies and installs or
-  removes the Windows tasks after UAC approval. Use the menu beside MemFs to
-  select `memefs-x64.exe`. The WinFsp menu opens Windows Installer for the
+  removes the Windows tasks after UAC approval. If MemFs is missing, a warning
+  tells you to select `memefs-x64.exe` from the menu beside MemFs. RAMDisk copies
+  the verified executable, the controller and a manifest into the protected
+  `runtime` folder inside the application folder. The WinFsp menu opens Windows
+  Installer for the
   [pinned MSI](https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi)
   you select locally. RAMDisk checks its SHA-256 first. Removing WinFsp
   affects other applications using the driver and removes the entire product.
 
-Privileged RAMDisk actions run the current executable elevated. On failure,
-the helper displays the error in a Windows dialog. If installation stopped
-after copying files, check both scheduled tasks and the protected installation
-folder before retrying. RAMDisk will not overwrite that folder.
-The CLI remains available; run `ramdisk.exe --help` to
-list its commands. Changing TEMP/TMP affects new processes; restart apps that
-still use the old temp folder.
+Privileged RAMDisk actions run the protected application controller elevated.
+On failure, the helper displays the error in a Windows dialog. Interrupted
+installations are repaired from managed files when you press **Repair RAMDisk**;
+unknown files are rejected rather than overwritten. The CLI remains available;
+run `ramdisk.exe --help` to list its commands. Changing TEMP/TMP affects new
+processes; restart apps that still use the old temp folder.
 
 Windows shells may return before a GUI executable exits. In PowerShell scripts,
 pipe CLI output through `Out-String` before reading `$LASTEXITCODE`, for example
@@ -123,7 +126,7 @@ upstream installer default. Pass another path when the backend lives elsewhere:
 .\target\release\ramdisk.exe install "D:\tools\memefs\memefs-x64.exe"
 ```
 
-Installation copies the controller and existing backend into `%ProgramFiles%\RAMDisk`, restricts directory permissions, then registers and starts both tasks. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable. Do not provide an untrusted executable. Existing install directories and tasks are rejected rather than overwritten.
+Installation copies the controller and backend into the protected `runtime` folder inside the application folder (`%ProgramFiles%\RAMDisk\runtime` for the default installer), protects the application and `%ProgramData%\RAMDisk` permissions, then registers and starts both tasks. The application folder must be on local NTFS with administrator-protected ancestors and no reparse points; unknown files are rejected. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable verified by SHA-256. Interrupted installations can be repaired by running the same command or Setup again. Source builds outside an installed protected folder refuse privileged installation and elevation.
 
 By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP. This does not guarantee compatibility with all installers.
 
@@ -174,9 +177,11 @@ RAMDisk restores the registry type and contents, or removes a value that was
 originally absent. It leaves values alone if the user has since changed them.
 
 Stop the watchdog before running `restore` manually. `uninstall` removes the
-tasks and restores the saved settings. Installed binaries remain for manual
-removal after processes exit. Reinstall requires manually removing the previous
-protected installation directory.
+tasks and restores the saved settings. Protected runtime files remain for
+manual removal after processes exit, and the Inno Setup uninstaller removes
+only the installed controller and uninstaller. Remove the tasks in Setup before
+uninstalling the application, then delete the `runtime` folder manually if it
+is no longer needed. Reinstalling or repairing reuses the managed runtime.
 
 ## Verification
 
@@ -218,7 +223,7 @@ problem may remain even with correct permissions.
 
 - Windows process environments are inherited snapshots. Registry changes and WM_SETTINGCHANGE cannot force existing applications to change TEMP. Sign out or restart affected apps.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
-- Single interactive user, fixed drive R:, fixed 8 GiB, no tray GUI. The monitor uses a native message box rather than a notification-center toast.
+- Single interactive user and no tray UI. The monitor uses a native message box rather than a notification-center toast.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.
 

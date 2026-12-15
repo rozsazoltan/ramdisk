@@ -15,6 +15,8 @@ mod dependencies;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod runtime;
+#[cfg(windows)]
 mod gui;
 
 #[cfg(windows)]
@@ -22,6 +24,18 @@ fn main() {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     let helper = args.first().is_some_and(|arg| arg == "--gui-helper");
     if helper {
+        args.remove(0);
+        let expected = match args.first().cloned() {
+            Some(sid) => sid,
+            None => {
+                windows::message_box("RAMDisk operation failed", "Elevated helper identity missing.");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = windows::verify_elevated_user(&expected) {
+            windows::message_box("RAMDisk operation failed", &error.to_string());
+            std::process::exit(1);
+        }
         args.remove(0);
     } else if !args.is_empty() && args[0] != "gui" {
         windows::attach_console();

@@ -61,6 +61,7 @@ pub fn apply_file(incoming: &Path) -> win::Result<()> {
     let mut new_config = Config::load(incoming)?;
     new_config.normalize();
     new_config.validate()?;
+    crate::redirects::validate_config(&new_config)?;
     let old_config = load()?;
     if system_drive() == Some(new_config.drive_letter) {
         return Err("The Windows system drive cannot be used for the RAM disk".into());

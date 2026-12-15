@@ -69,10 +69,12 @@ The executable is `target\release\ramdisk.exe`.
 ## Desktop interface
 
 Launch `ramdisk.exe` without arguments (or from the Start menu shortcut) to
-open the GUI. The `gui` command does the same. The interface has three pages:
+open the GUI. The `gui` command does the same. The interface has four pages:
 
 - **Overview** shows the mount state, Start/Stop controls, the Open folder
   shortcut and the configured fallback message.
+- **Folders** lets you pick arbitrary folders to redirect onto the RAM disk
+  while it is running. See [Folder redirection](#folder-redirection).
 - **Settings** edits the drive letter, temp folder, RAM limit, autostart and
   extra fallback message. Saving stops and recreates installed tasks in the
   stopped state and applies the settings after a UAC prompt.
@@ -128,14 +130,36 @@ upstream installer default. Pass another path when the backend lives elsewhere:
 
 Installation copies the controller and backend into the protected `runtime` folder inside the application folder (`%ProgramFiles%\RAMDisk\runtime` for the default installer), protects the application and `%ProgramData%\RAMDisk` permissions, then registers and starts both tasks. The application folder must be on local NTFS with administrator-protected ancestors and no reparse points; unknown files are rejected. The existing WinFsp Core installation is required; the backend must be the standalone memefs executable verified by SHA-256. Interrupted installations can be repaired by running the same command or Setup again. Source builds outside an installed protected folder refuse privileged installation and elevation.
 
-By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP. This does not guarantee compatibility with all installers.
+By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp` and `R:\Folders`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP and Folders. This does not guarantee compatibility with all installers.
+
+## Folder redirection
+
+Open **Folders** in the GUI, choose **Add folder...** and select an existing
+folder with the native Windows picker. Save and apply; the next time the RAM
+disk starts, the watchdog replaces each selected folder with a directory
+junction into `R:\Folders`. The original folder is first renamed to a sibling
+backup named `<folder>.ramdisk-backup-<hash>`, so its contents stay on disk. If
+the RAM disk stops, falls back, or Windows shuts down, RAMDisk removes the
+junction and restores the backup. Files created while the redirect was active
+live only on the RAM disk and are lost when it stops or the machine restarts.
+Close applications using a folder before enabling or removing it.
+
+Redirects are user-level filesystem operations performed by the watchdog, not
+by SYSTEM. System locations (Windows, Program Files, ProgramData, the RAMDisk
+application folder), whole user profile/AppData/shell folders, the RAM disk
+drive, reparse points and nested or duplicate folder selections are refused.
+The configuration is stored in protected
+`%ProgramData%\RAMDisk\config.json` as the `redirect_folders` string array.
+Applying settings validates redirect paths before stopping tasks and restores
+the previous redirects first.
 
 ## Settings
 
-The drive letter, temp folder name, RAM size, autostart and optional extra
-fallback message are stored in `%ProgramData%\RAMDisk\config.json`. Defaults are
-`R:`, `Temp`, 8 GiB, autostart enabled and an empty extra message. Print the
-effective settings with:
+The drive letter, temp folder name, RAM size, autostart, optional extra
+fallback message and redirected folders are stored in
+`%ProgramData%\RAMDisk\config.json`. Defaults are `R:`, `Temp`, 8 GiB, autostart
+enabled, an empty extra message and no redirected folders. Print the effective
+settings with:
 
 ```powershell
 .\target\release\ramdisk.exe config
@@ -149,9 +173,10 @@ from an elevated PowerShell using your own account:
 ```
 
 Applying changes is fail-closed: if RAMDisk tasks exist, they are stopped,
-the original `TEMP`/`TMP` values are restored using the old settings, and the
-tasks are recreated without starting them. Start RAMDisk afterwards. A drive
-letter already in use or the Windows system drive is rejected. With autostart
+redirected folders and the original `TEMP`/`TMP` values are restored using the
+old settings, and the tasks are recreated without starting them. Start RAMDisk
+afterwards. A drive letter already in use, the Windows system drive, unsafe
+redirect locations and nested redirect folders are rejected. With autostart
 disabled, manual `start` still works; boot and logon triggers are disabled.
 The extra fallback message is appended to fallback notifications.
 
@@ -224,6 +249,7 @@ problem may remain even with correct permissions.
 - Windows process environments are inherited snapshots. Registry changes and WM_SETTINGCHANGE cannot force existing applications to change TEMP. Sign out or restart affected apps.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
 - Single interactive user and no tray UI. The monitor uses a native message box rather than a notification-center toast.
+- Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.
 

@@ -21,6 +21,7 @@ extern "system" {
     fn FreeConsole() -> i32;
     fn GetStdHandle(kind: u32) -> Handle;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
@@ -51,11 +52,28 @@ struct ShellExecuteInfoW {
     h_icon_or_monitor: Handle,
     h_process: Handle,
 }
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: Handle,
+    pidl_root: *const std::ffi::c_void,
+    display_name: *mut u16,
+    title: *const u16,
+    flags: u32,
+    callback: Option<unsafe extern "system" fn(Handle, u32, isize, isize) -> i32>,
+    l_param: isize,
+    image: i32,
+}
 #[link(name = "shell32")]
 extern "system" {
     fn IsUserAnAdmin() -> i32;
     fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
     fn ShellExecuteW(hwnd: Handle, op: *const u16, file: *const u16, params: *const u16, directory: *const u16, show: i32) -> Handle;
+    fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *mut std::ffi::c_void;
+    fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, path: *mut u16) -> i32;
+}
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(memory: *mut std::ffi::c_void);
 }
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
 pub fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
@@ -95,6 +113,33 @@ pub fn pick_file(title: &str, filter: &str) -> Result<Option<String>> {
         };
     }
     let len = path.iter().position(|&c| c == 0).ok_or("Invalid file path")?;
+    Ok(Some(String::from_utf16(&path[..len])?))
+}
+pub fn pick_folder(title: &str) -> Result<Option<String>> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    let mut display = [0u16; 260];
+    let title = wide(title);
+    let mut info = BrowseInfoW {
+        hwnd_owner: unsafe { GetActiveWindow() },
+        pidl_root: ptr::null(),
+        display_name: display.as_mut_ptr(),
+        title: title.as_ptr(),
+        flags: 0x0001 | 0x0010 | 0x0040, // RETURNONLYFSDIRS | EDITBOX | NEWDIALOGSTYLE
+        callback: None,
+        l_param: 0,
+        image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut info) };
+    if pidl.is_null() {
+        return Ok(None);
+    }
+    let mut path = [0u16; 32768];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl); }
+    if ok == 0 {
+        return Err("Could not read the selected folder path".into());
+    }
+    let len = path.iter().position(|&c| c == 0).ok_or("Invalid folder path")?;
     Ok(Some(String::from_utf16(&path[..len])?))
 }
 pub fn message_box(title: &str, message: &str) {
@@ -185,6 +230,14 @@ pub fn system_drive() -> Option<char> {
     if len == 0 || len >= buffer.len() { return None; }
     String::from_utf16(&buffer[..len]).ok()?.chars().next().map(|c| c.to_ascii_uppercase())
 }
+pub fn windows_directory() -> Result<PathBuf> {
+    let mut buffer = [0u16; 32768];
+    let len = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(PathBuf::from(String::from_utf16(&buffer[..len])?))
+}
 pub fn system_tool(name: &str) -> Result<Command> {
     let mut buffer = [0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
@@ -227,9 +280,12 @@ pub fn broadcast_environment() {
     unsafe { SendMessageTimeoutW(0xffffusize as Handle, 0x001a, 0, setting.as_ptr() as isize, 0x0002, 1000, &mut result); }
 }
 pub fn popup(message: String) {
+    popup_with_title("RAMDisk - SSD fallback", message);
+}
+pub fn popup_with_title(title: &str, message: String) {
+    let title = wide(title);
     std::thread::spawn(move || {
         let msg = wide(&message);
-        let title = wide("RAMDisk - SSD fallback");
         unsafe { MessageBoxW(ptr::null_mut(), msg.as_ptr(), title.as_ptr(), 0x30 | 0x10000 | 0x40000); }
     });
 }

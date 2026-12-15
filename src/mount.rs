@@ -12,6 +12,7 @@ pub fn run(sid: &str) -> Result<()> {
     let size = config.ram_bytes().to_string();
     let mount_point = config.mount_point();
     let temp = config.temp_dir();
+    let folders = crate::redirects::folders_root(&config);
     let ready = config.ready_file();
     let job = win::Job::new()?;
     let mut child = Command::new(&exe)
@@ -27,9 +28,11 @@ pub fn run(sid: &str) -> Result<()> {
         if Instant::now() >= deadline { return Err("Mount timed out".into()); }
         thread::sleep(Duration::from_millis(300));
     }
-    fs::create_dir(&temp)?;
-    win::checked(win::system_tool("icacls.exe")?.arg(&temp).args(["/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
-    win::checked(win::system_tool("icacls.exe")?.arg(&temp).args(["/setowner", &format!("*{sid}")]))?;
+    for dir in [&temp, &folders] {
+        fs::create_dir(dir)?;
+        win::checked(win::system_tool("icacls.exe")?.arg(dir).args(["/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
+        win::checked(win::system_tool("icacls.exe")?.arg(dir).args(["/setowner", &format!("*{sid}")]))?;
+    }
     fs::write(&ready, b"ready")?;
     win::checked(win::system_tool("icacls.exe")?.arg(&ready).args(["/grant:r", &format!("*{sid}:(R)")]))?;
     loop {

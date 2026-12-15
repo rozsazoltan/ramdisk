@@ -10,6 +10,8 @@ pub const DEFAULT_RAM_GIB: u32 = 8;
 pub const MIN_RAM_GIB: u32 = 1;
 pub const MAX_RAM_GIB: u32 = 128;
 pub const MAX_FALLBACK_MESSAGE: usize = 500;
+pub const MAX_REDIRECT_FOLDERS: usize = 32;
+pub const MAX_REDIRECT_PATH: usize = 1024;
 
 const RESERVED_FOLDERS: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -24,6 +26,7 @@ pub struct Config {
     pub ram_gib: u32,
     pub autostart: bool,
     pub fallback_message: String,
+    pub redirect_folders: Vec<String>,
 }
 
 impl Default for Config {
@@ -34,8 +37,70 @@ impl Default for Config {
             ram_gib: DEFAULT_RAM_GIB,
             autostart: true,
             fallback_message: String::new(),
+            redirect_folders: Vec::new(),
         }
     }
+}
+
+pub fn normalize_redirect_folder(input: &str) -> Result<String, String> {
+    let trimmed = input.trim().replace('/', "\\");
+    if trimmed.len() > MAX_REDIRECT_PATH {
+        return Err(format!(
+            "Redirect folder path cannot exceed {MAX_REDIRECT_PATH} characters"
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return Err(format!(
+            "Redirect folder must be an absolute path with a drive letter: {input}"
+        ));
+    }
+    let mut rest = &trimmed[3..];
+    while let Some(stripped) = rest.strip_suffix('\\') {
+        rest = stripped;
+    }
+    if rest.is_empty() {
+        return Err("A drive root cannot be redirected".into());
+    }
+    let mut parts = Vec::new();
+    for part in rest.split('\\') {
+        if part.is_empty() {
+            return Err(format!("Redirect folder contains an empty path component: {input}"));
+        }
+        if part == "." || part == ".." {
+            return Err("Redirect folder cannot contain . or .. components".into());
+        }
+        if part.ends_with(' ') || part.ends_with('.') {
+            return Err("Redirect folder names cannot end with a space or dot".into());
+        }
+        if part.chars().any(|c| {
+            c < ' ' || c == '\x7f' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        }) {
+            return Err("Redirect folder contains characters Windows does not allow in a file name".into());
+        }
+        let base = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+        if RESERVED_FOLDERS.contains(&base.as_str()) {
+            return Err("Redirect folder uses a reserved Windows device name".into());
+        }
+        parts.push(part);
+    }
+    Ok(format!(
+        "{}:\\{}",
+        (bytes[0] as char).to_ascii_uppercase(),
+        parts.join("\\")
+    ))
+}
+
+fn redirect_paths_nested(first: &str, second: &str) -> bool {
+    let first = first.to_ascii_lowercase();
+    let second = second.to_ascii_lowercase();
+    first == second
+        || first.starts_with(&(second.clone() + "\\"))
+        || second.starts_with(&(first + "\\"))
 }
 
 fn valid_folder(folder: &str) -> Result<(), String> {
@@ -83,6 +148,25 @@ impl Config {
         {
             return Err("Fallback message contains control characters".into());
         }
+        if self.redirect_folders.len() > MAX_REDIRECT_FOLDERS {
+            return Err(format!(
+                "At most {MAX_REDIRECT_FOLDERS} folders can be redirected"
+            ));
+        }
+        let mut normalized: Vec<String> = Vec::with_capacity(self.redirect_folders.len());
+        for folder in &self.redirect_folders {
+            let folder = normalize_redirect_folder(folder)?;
+            for (index, existing) in normalized.iter().enumerate() {
+                if redirect_paths_nested(&folder, existing) {
+                    return Err(format!(
+                        "Redirect folder {} duplicates or is nested with {}",
+                        folder,
+                        self.redirect_folders[index]
+                    ));
+                }
+            }
+            normalized.push(folder);
+        }
         Ok(())
     }
 
@@ -90,6 +174,11 @@ impl Config {
         self.drive_letter = self.drive_letter.to_ascii_uppercase();
         self.temp_folder = self.temp_folder.trim().to_string();
         self.fallback_message = self.fallback_message.trim().to_string();
+        self.redirect_folders = self
+            .redirect_folders
+            .iter()
+            .map(|folder| normalize_redirect_folder(folder).unwrap_or_else(|_| folder.trim().to_string()))
+            .collect();
     }
 
     pub fn root(&self) -> String {
@@ -177,6 +266,7 @@ mod tests {
             ram_gib: 12,
             autostart: false,
             fallback_message: "Check IT.".into(),
+            ..Config::default()
         };
         config.validate().unwrap();
         assert_eq!(config.temp_dir(), r"Q:\Scratch");
@@ -248,5 +338,41 @@ mod tests {
         assert_eq!(config.temp_folder, "Temp");
         assert_eq!(config.fallback_message, "hello");
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn validates_and_normalizes_redirect_folders() {
+        let mut config = Config::default();
+        config.redirect_folders = vec![
+            r"c:\users\me\AppData\Local\Google\Chrome\User Data\Default\Cache\ ".into(),
+            r"D:/Work/cache/".into(),
+        ];
+        config.normalize();
+        assert_eq!(config.redirect_folders[0], r"C:\users\me\AppData\Local\Google\Chrome\User Data\Default\Cache");
+        assert_eq!(config.redirect_folders[1], r"D:\Work\cache");
+        config.validate().unwrap();
+
+        for bad in [
+            "", "relative\\path", r"C:\", r"C:\foo\\bar", r"C:\foo\..\bar",
+            r"C:\foo.", r"C:\CON", r"\\server\share\foo", r"C:\a?b", r"\\?\C:\foo",
+        ] {
+            let mut config = Config::default();
+            config.redirect_folders = vec![bad.into()];
+            assert!(config.validate().is_err(), "redirect {bad:?} accepted");
+        }
+
+        let mut duplicate = Config::default();
+        duplicate.redirect_folders = vec![r"C:\Cache".into(), r"c:\cache\".into()];
+        assert!(duplicate.validate().is_err());
+
+        let mut nested = Config::default();
+        nested.redirect_folders = vec![r"C:\Cache".into(), r"C:\Cache\Child".into()];
+        assert!(nested.validate().is_err());
+
+        let mut too_many = Config::default();
+        too_many.redirect_folders = (0..=MAX_REDIRECT_FOLDERS)
+            .map(|i| format!(r"C:\Cache{i}"))
+            .collect();
+        assert!(too_many.validate().is_err());
     }
 }

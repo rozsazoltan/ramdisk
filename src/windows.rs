@@ -17,7 +17,9 @@ struct ExtendedLimits { basic: BasicLimits, io: IoCounters, process_memory_limit
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn AttachConsole(pid: u32) -> i32;
     fn FreeConsole() -> i32;
+    fn GetStdHandle(kind: u32) -> Handle;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
@@ -58,6 +60,43 @@ extern "system" {
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
 pub fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
 pub fn detach_console() { unsafe { FreeConsole(); } }
+pub fn attach_console() {
+    // Preserve inherited pipes when a shell captures CLI output.
+    unsafe {
+        if GetStdHandle(-11i32 as u32).is_null() {
+            AttachConsole(u32::MAX);
+        }
+    }
+}
+
+pub fn pick_backend() -> Result<Option<String>> {
+    pick_file("Select MemFs Extended", "MemFs Extended (memefs-x64.exe)\0*.exe\0")
+}
+
+pub fn pick_file(title: &str, filter: &str) -> Result<Option<String>> {
+    use windows_sys::Win32::UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::GetActiveWindow};
+    let mut path = vec![0u16; 32768];
+    let title = wide(title);
+    let filter = wide(filter);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: unsafe { GetActiveWindow() },
+        lpstrTitle: title.as_ptr(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return match unsafe { CommDlgExtendedError() } {
+            0 => Ok(None),
+            code => Err(format!("File picker failed ({code:#x})").into()),
+        };
+    }
+    let len = path.iter().position(|&c| c == 0).ok_or("Invalid file path")?;
+    Ok(Some(String::from_utf16(&path[..len])?))
+}
 pub fn message_box(title: &str, message: &str) {
     let msg = wide(message);
     let caption = wide(title);
@@ -91,7 +130,7 @@ pub fn run_elevated(args: &[&str]) -> Result<()> {
     let exe = std::env::current_exe()?;
     let file = wide(&exe.to_string_lossy());
     let parameters = args.iter().map(|arg| quote_argument(arg)).collect::<Vec<_>>().join(" ");
-    let params = wide(&parameters);
+    let params = wide(&format!("--gui-helper {parameters}"));
     let verb = wide("runas");
     let mut info: ShellExecuteInfoW = unsafe { mem::zeroed() };
     info.cb_size = mem::size_of::<ShellExecuteInfoW>() as u32;
@@ -119,7 +158,7 @@ pub fn run_elevated(args: &[&str]) -> Result<()> {
         return Err(format!("Could not read elevated helper exit code: {}", io::Error::last_os_error()).into());
     }
     if code != 0 {
-        return Err(format!("Elevated operation failed (exit code {code}). Run the same command in an elevated terminal for details.").into());
+        return Err(format!("RAMDisk {} failed (exit code {code}). Check the Windows error dialog.", args[0]).into());
     }
     Ok(())
 }

@@ -63,7 +63,7 @@ jobs:
           }
           $version = $Matches.version
           ./tools/calver.ps1 -Mode ValidateTag -Tag "v$version"
-          $cli = & .\target\release\ramdisk.exe --version
+          $cli = (& .\target\release\ramdisk.exe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $cli -cne "ramdisk $version") {
             throw "Unexpected CLI version: $cli"
           }

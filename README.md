@@ -76,12 +76,24 @@ open the GUI. The `gui` command does the same. The interface has three pages:
   extra fallback message. Saving stops and recreates installed tasks in the
   stopped state and applies the settings after a UAC prompt.
 - **Setup** checks the pinned WinFsp and MemFs dependencies and installs or
-  removes the Windows tasks after UAC approval.
+  removes the Windows tasks after UAC approval. Use the menu beside MemFs to
+  select `memefs-x64.exe`. The WinFsp menu opens Windows Installer for the
+  [pinned MSI](https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi)
+  you select locally. RAMDisk checks its SHA-256 first. Removing WinFsp
+  affects other applications using the driver and removes the entire product.
 
-Privileged actions run the current executable elevated and report success or
-failure in the window. The CLI remains available; run `ramdisk.exe --help` to
+Privileged RAMDisk actions run the current executable elevated. On failure,
+the helper displays the error in a Windows dialog. If installation stopped
+after copying files, check both scheduled tasks and the protected installation
+folder before retrying. RAMDisk will not overwrite that folder.
+The CLI remains available; run `ramdisk.exe --help` to
 list its commands. Changing TEMP/TMP affects new processes; restart apps that
 still use the old temp folder.
+
+Windows shells may return before a GUI executable exits. In PowerShell scripts,
+pipe CLI output through `Out-String` before reading `$LASTEXITCODE`, for example
+`$version = (& .\ramdisk.exe --version | Out-String).Trim()`. For commands
+without output, use `Start-Process -Wait -PassThru` and check `ExitCode`.
 
 ## Migrate from the script version
 

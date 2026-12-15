@@ -296,6 +296,36 @@ fn report(name: &str, result: Result<()>) -> bool {
     }
 }
 
+pub fn memfs_status(path: &Path) -> std::result::Result<(), String> {
+    let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let actual = sha256(&bytes).map_err(|error| error.to_string())?;
+    if actual != MEMFS_SHA256 {
+        return Err(format!(
+            "SHA-256 mismatch (got {}; expected {})",
+            &actual[..12],
+            &MEMFS_SHA256[..12]
+        ));
+    }
+    Ok(())
+}
+
+pub fn winfsp_status() -> std::result::Result<(), String> {
+    let dir = winfsp_dir().map_err(|error| error.to_string())?;
+    for file in ["winfsp-x64.dll", "winfsp-x64.sys"] {
+        let path = dir.join("bin").join(file);
+        match version(&path) {
+            Ok(version) if version == WINFSP_VERSION => {}
+            Ok(version) => {
+                return Err(format!(
+                    "{file}: found {version:?}, expected {WINFSP_VERSION:?}"
+                ))
+            }
+            Err(error) => return Err(format!("{file}: {error}")),
+        }
+    }
+    Ok(())
+}
+
 pub fn check(path: Option<&Path>) -> Result<()> {
     let backend = path
         .map(Path::to_path_buf)

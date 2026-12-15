@@ -1,20 +1,22 @@
 # RAMDisk
 
-Experimental Windows CLI application written in Rust. No PowerShell scripts or third-party Rust dependencies. Uses Windows Task Scheduler, registry tools, Win32 APIs and the existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver or a GUI.
+Experimental Windows application written in Rust with a lightweight egui
+desktop interface and a CLI. It uses Windows Task Scheduler, Win32 APIs and the
+existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver.
 
-This branch is a development preview. There is no published `ramdisk.exe` yet.
-Mounting, crash recovery, and TEMP switching still need Windows integration
+Mounting, crash recovery, and TEMP switching still need live Windows integration
 tests. Do not rely on this preview for important workloads.
 
 Licensed under [AGPL-3.0-or-later](LICENSE).
 
-## Windows installer and updates (planned)
+## Windows installer and updates
 
-The [Windows preview installer](installer/README.md) packages the CLI for the
-current user and lets them choose the application folder. It does not install
-WinFsp, MemFs Extended, or the background tasks. Selecting and installing
-dependency payloads inside setup is planned. Dependency versions change only
-with a RAMDisk release. The WinFsp driver requires administrator approval.
+The [Windows preview installer](installer/README.md) packages the desktop app
+and CLI for the current user and lets them choose the application folder. Its
+Start menu shortcut opens the GUI. It does not install WinFsp, MemFs Extended,
+or the background tasks. Selecting and installing dependency payloads inside
+setup is planned. Dependency versions change only with a RAMDisk release. The
+WinFsp driver requires administrator approval.
 
 RAMDisk will check for its own updates, verify the release before applying it,
 and keep the previous version recoverable if the update fails. Updates must
@@ -61,7 +63,25 @@ does not validate driver health, perform a mount, or change the current
 cargo build --release --locked
 ```
 
-The executable is `target\release\ramdisk.exe`. Source only; no prebuilt executable is included.
+The executable is `target\release\ramdisk.exe`.
+
+## Desktop interface
+
+Launch `ramdisk.exe` without arguments (or from the Start menu shortcut) to
+open the GUI. The `gui` command does the same. The interface has three pages:
+
+- **Overview** shows the mount state, Start/Stop controls, the Open folder
+  shortcut and the configured fallback message.
+- **Settings** edits the drive letter, temp folder, RAM limit, autostart and
+  extra fallback message. Saving stops and recreates installed tasks in the
+  stopped state and applies the settings after a UAC prompt.
+- **Setup** checks the pinned WinFsp and MemFs dependencies and installs or
+  removes the Windows tasks after UAC approval.
+
+Privileged actions run the current executable elevated and report success or
+failure in the window. The CLI remains available; run `ramdisk.exe --help` to
+list its commands. Changing TEMP/TMP affects new processes; restart apps that
+still use the old temp folder.
 
 ## Migrate from the script version
 

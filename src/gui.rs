@@ -1,0 +1,1069 @@
+use crate::{
+    dependencies, settings, tasks,
+    windows::{self as win, Result},
+};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke,
+    TextStyle, Vec2,
+};
+use ramdisk::config::{Config, MAX_FALLBACK_MESSAGE, MAX_RAM_GIB, MIN_RAM_GIB};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x11);
+const SIDEBAR: Color32 = Color32::from_rgb(0x15, 0x15, 0x17);
+const PANEL: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1f);
+const INPUT: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0f);
+const WIDGET: Color32 = Color32::from_rgb(0x23, 0x23, 0x28);
+const HOVER: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x36);
+const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x30);
+const TEXT: Color32 = Color32::from_rgb(0xf4, 0xf4, 0xf5);
+const MUTED: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
+const ACCENT: Color32 = Color32::from_rgb(0xfa, 0xb2, 0x83);
+const ON_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x12, 0x0c);
+const SUCCESS: Color32 = Color32::from_rgb(0x86, 0xef, 0xac);
+const WARNING: Color32 = Color32::from_rgb(0xfc, 0xd3, 0x4d);
+const ERROR: Color32 = Color32::from_rgb(0xfc, 0xa5, 0xa5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Settings,
+    Setup,
+}
+
+#[derive(Clone, Copy)]
+enum NoticeKind {
+    Info,
+    Success,
+    Error,
+}
+
+struct Notice {
+    kind: NoticeKind,
+    text: String,
+}
+
+impl Notice {
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Info,
+            text: text.into(),
+        }
+    }
+    fn success(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Success,
+            text: text.into(),
+        }
+    }
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Error,
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Confirm {
+    Stop,
+    Uninstall,
+}
+
+pub struct App {
+    page: Page,
+    saved: Config,
+    draft: Config,
+    installed: bool,
+    present: bool,
+    mounted: bool,
+    notice: Option<Notice>,
+    confirm: Option<Confirm>,
+    backend: String,
+    memfs_check: std::result::Result<(), String>,
+    winfsp_check: std::result::Result<(), String>,
+    admin: bool,
+    system_drive: Option<char>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_style(&cc.egui_ctx);
+        let backend = dependencies::default_backend()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let saved = settings::load().unwrap_or_else(|_| Config::default());
+        let mut app = Self {
+            page: Page::Overview,
+            draft: saved.clone(),
+            saved,
+            installed: false,
+            present: false,
+            mounted: false,
+            notice: None,
+            confirm: None,
+            memfs_check: Err("Not checked yet".into()),
+            winfsp_check: Err("Not checked yet".into()),
+            backend,
+            admin: win::is_admin(),
+            system_drive: env::var("SystemDrive")
+                .ok()
+                .and_then(|value| value.chars().next())
+                .map(|value| value.to_ascii_uppercase()),
+        };
+        app.refresh();
+        app.check_dependencies();
+        app
+    }
+
+    fn refresh(&mut self) {
+        self.installed = tasks::tasks_exist().unwrap_or(false);
+        self.present = Path::new(&self.saved.root()).exists();
+        self.mounted = self.present && Path::new(&self.saved.ready_file()).is_file();
+        self.admin = win::is_admin();
+    }
+
+    fn check_dependencies(&mut self) {
+        let path = PathBuf::from(self.backend.trim());
+        self.memfs_check = if path.as_os_str().is_empty() {
+            Err("Enter the path to memefs-x64.exe".into())
+        } else {
+            dependencies::memfs_status(&path)
+        };
+        self.winfsp_check = dependencies::winfsp_status();
+    }
+
+    fn sync_from_disk(&mut self) {
+        match settings::load() {
+            Ok(config) => {
+                self.saved = config.clone();
+                self.draft = config;
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(format!("Could not read settings: {error}")));
+            }
+        }
+        self.refresh();
+    }
+
+    fn dependencies_ready(&self) -> bool {
+        self.memfs_check.is_ok() && self.winfsp_check.is_ok()
+    }
+
+    fn start_ramdisk(&mut self) {
+        match win::run_elevated(&["start"]) {
+            Ok(()) => {
+                let ready = wait_for(&self.saved, true);
+                self.refresh();
+                if ready {
+                    self.notice = Some(Notice::success(
+                        "RAM disk started. TEMP and TMP now point to the RAM disk.",
+                    ));
+                } else {
+                    self.notice = Some(Notice::error(
+                        "Start was requested, but the RAM disk did not become ready. Check dependencies and the watchdog log.",
+                    ));
+                }
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(error.to_string()));
+            }
+        }
+    }
+
+    fn stop_ramdisk(&mut self) {
+        let old = self.saved.clone();
+        match win::run_elevated(&["stop"]) {
+            Ok(()) => {
+                let gone = wait_for(&old, false);
+                self.refresh();
+                if gone {
+                    self.notice = Some(Notice::success(
+                        "RAM disk stopped. Original TEMP and TMP settings are restored.",
+                    ));
+                } else {
+                    self.notice = Some(Notice::error(
+                        "Stop was requested, but the drive is still present. Check for a stale backend process.",
+                    ));
+                }
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(error.to_string()));
+            }
+        }
+    }
+
+    fn uninstall(&mut self) {
+        match win::run_elevated(&["uninstall"]) {
+            Ok(()) => {
+                self.notice = Some(Notice::success(
+                    "Tasks removed. Original TEMP and TMP settings were restored; installed files remain in Program Files.",
+                ));
+                self.sync_from_disk();
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(error.to_string()));
+            }
+        }
+    }
+
+    fn install(&mut self) {
+        let backend = self.backend.trim().to_string();
+        if backend.is_empty() {
+            self.notice = Some(Notice::error("Enter the path to memefs-x64.exe"));
+            return;
+        }
+        match win::run_elevated(&["install", &backend]) {
+            Ok(()) => {
+                let ready = wait_for(&self.saved, true);
+                self.notice = Some(if ready {
+                    Notice::success("RAMDisk installed and started.")
+                } else {
+                    Notice::info(
+                        "RAMDisk installed. The RAM disk did not become ready yet; check Setup and Overview.",
+                    )
+                });
+                self.sync_from_disk();
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(error.to_string()));
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let mut next = self.draft.clone();
+        next.normalize();
+        if let Err(error) = next.validate() {
+            self.notice = Some(Notice::error(error));
+            return;
+        }
+        let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+            self.notice = Some(Notice::error("LOCALAPPDATA is not available"));
+            return;
+        };
+        let path = base
+            .join("RAMDisk")
+            .join(format!("pending-config-{}.json", std::process::id()));
+        if let Err(error) = next.save(&path) {
+            self.notice = Some(Notice::error(error));
+            return;
+        }
+        let arg = path.to_string_lossy().into_owned();
+        let had_tasks = self.installed;
+        let result = win::run_elevated(&["apply", &arg]);
+        let _ = fs::remove_file(&path);
+        match result {
+            Ok(()) => {
+                self.notice = Some(Notice::success(if had_tasks {
+                    "Settings applied. Installed tasks were recreated in the stopped state; start the RAM disk to use the new settings."
+                } else {
+                    "Settings saved."
+                }));
+                self.sync_from_disk();
+            }
+            Err(error) => {
+                self.notice = Some(Notice::error(error.to_string()));
+                self.sync_from_disk();
+            }
+        }
+    }
+
+    fn run_confirm(&mut self, action: Confirm) {
+        match action {
+            Confirm::Stop => self.stop_ramdisk(),
+            Confirm::Uninstall => self.uninstall(),
+        }
+    }
+
+    fn state_label(&self) -> (&'static str, Color32) {
+        if !self.installed {
+            ("Not set up", MUTED)
+        } else if self.mounted {
+            ("Running", SUCCESS)
+        } else if self.present {
+            ("Drive in use", WARNING)
+        } else {
+            ("Stopped", WARNING)
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(8), ACCENT);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "R",
+                FontId::proportional(19.0),
+                ON_ACCENT,
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("RAMDisk").size(16.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+        });
+        ui.add_space(22.0);
+        let (label, color) = self.state_label();
+        egui::Frame::new()
+            .fill(WIDGET)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    status_dot(ui, color);
+                    ui.label(RichText::new(label).size(12.0).color(TEXT));
+                });
+            });
+        ui.add_space(22.0);
+        for (page, title) in [
+            (Page::Overview, "Overview"),
+            (Page::Settings, "Settings"),
+            (Page::Setup, "Setup"),
+        ] {
+            let selected = self.page == page;
+            let fill = if selected {
+                Color32::from_rgb(0x26, 0x24, 0x22)
+            } else {
+                Color32::TRANSPARENT
+            };
+            let text = RichText::new(title)
+                .size(14.0)
+                .color(if selected { ACCENT } else { TEXT });
+            let button = egui::Button::new(text)
+                .fill(fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(8)
+                .min_size(Vec2::new(ui.available_width(), 34.0));
+            if ui.add(button).clicked() {
+                self.page = page;
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.label(
+                RichText::new(if self.admin {
+                    "Administrator"
+                } else {
+                    "Standard user"
+                })
+                .size(11.0)
+                .color(MUTED),
+            );
+            ui.label(
+                RichText::new(settings::config_path().to_string_lossy())
+                    .size(10.5)
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+        });
+    }
+
+    fn header(&self, ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(26.0).strong().color(TEXT));
+                ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (label, color) = self.state_label();
+                pill(ui, label, color);
+            });
+        });
+        ui.add_space(16.0);
+        if let Some(notice) = &self.notice {
+            notice_banner(ui, notice);
+            ui.add_space(12.0);
+        }
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Overview",
+            "Your RAM-backed temporary workspace on Windows.",
+        );
+        card(ui, |ui| {
+            let (title, description) = if !self.installed {
+                (
+                    "Not set up yet",
+                    "Install WinFsp and MemFs, then open Setup to install the RAM disk tasks.",
+                )
+            } else if self.mounted {
+                (
+                    "RAM disk active",
+                    "TEMP and TMP point to the RAM disk. Files disappear when it stops or Windows restarts.",
+                )
+            } else if self.present {
+                (
+                    "Drive letter in use",
+                    "The configured drive is still present but not ready. Stop it or choose another drive letter in Settings.",
+                )
+            } else {
+                (
+                    "Installed and stopped",
+                    "Tasks are registered. Start the RAM disk to redirect TEMP and TMP.",
+                )
+            };
+            ui.label(RichText::new(title).size(20.0).strong().color(TEXT));
+            ui.label(RichText::new(description).size(13.0).color(MUTED));
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  ->  {}",
+                    self.saved.root(),
+                    self.saved.temp_dir()
+                ))
+                .monospace()
+                .size(13.0)
+                .color(ACCENT),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, true, "Refresh").clicked() {
+                    self.refresh();
+                    self.notice = None;
+                }
+                if primary_button(ui, self.installed && !self.present, "Start").clicked() {
+                    self.start_ramdisk();
+                }
+                if danger_button(ui, self.present, "Stop").clicked() {
+                    self.confirm = Some(Confirm::Stop);
+                }
+                if secondary_button(ui, self.mounted, "Open folder").clicked() {
+                    if let Err(error) = win::open_folder(&self.saved.temp_dir()) {
+                        self.notice = Some(Notice::error(error.to_string()));
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+        ui.columns(2, |columns| {
+            stat_card(
+                &mut columns[0],
+                "Drive",
+                &self.saved.root(),
+                "Mounted volume",
+            );
+            stat_card(
+                &mut columns[1],
+                "Temp folder",
+                &self.saved.temp_dir(),
+                "Redirected user TEMP/TMP",
+            );
+        });
+        ui.add_space(14.0);
+        ui.columns(2, |columns| {
+            stat_card(
+                &mut columns[0],
+                "RAM limit",
+                &format!("{} GiB", self.saved.ram_gib),
+                "Filesystem size budget",
+            );
+            stat_card(
+                &mut columns[1],
+                "Autostart",
+                if self.saved.autostart {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                },
+                "Start with Windows",
+            );
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            section_title(ui, "Automatic fallback");
+            ui.label(
+                RichText::new(
+                    "If the RAM disk stops, becomes unhealthy, or its watchdog fails, RAMDisk restores your original user TEMP and TMP values and shows a notification. Running apps keep their own environment until restarted.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            if self.saved.fallback_message.trim().is_empty() {
+                ui.label(
+                    RichText::new("No extra fallback message configured.")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(RichText::new("Extra message shown on fallback:").size(12.0).color(MUTED));
+                egui::Frame::new()
+                    .fill(INPUT)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&self.saved.fallback_message).size(13.0).color(TEXT));
+                    });
+            }
+            if !self.installed {
+                ui.add_space(10.0);
+                if secondary_button(ui, true, "Open Setup").clicked() {
+                    self.page = Page::Setup;
+                }
+            }
+        });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Settings",
+            "Configure the mount, memory budget, startup and fallback message.",
+        );
+        let mut normalized = self.draft.clone();
+        normalized.normalize();
+        let validation = normalized.validate();
+        let changed = normalized != self.saved;
+        let mut save_clicked = false;
+        let mut discard_clicked = false;
+        card(ui, |ui| {
+            section_title(ui, "Mount");
+            ui.horizontal(|ui| {
+                field_label(ui, "Drive letter");
+                egui::ComboBox::from_id_salt("drive-letter")
+                    .selected_text(format!("{}:", self.draft.drive_letter))
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        for letter in 'A'..='Z' {
+                            if Some(letter) == self.system_drive {
+                                continue;
+                            }
+                            ui.selectable_value(
+                                &mut self.draft.drive_letter,
+                                letter,
+                                format!("{letter}:"),
+                            );
+                        }
+                    });
+            });
+            if Some(self.draft.drive_letter) == self.system_drive {
+                ui.label(
+                    RichText::new("The Windows system drive cannot be selected.")
+                        .size(12.0)
+                        .color(WARNING),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Mount target: {}  ->  {}",
+                    normalized.mount_point(),
+                    normalized.root()
+                ))
+                .monospace()
+                .size(12.0)
+                .color(MUTED),
+            );
+            ui.add_space(12.0);
+            field_label(ui, "Temp folder inside the RAM disk");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.draft.temp_folder)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Temp")
+                    .margin(Margin::same(10)),
+            );
+            ui.label(
+                RichText::new(format!("Full path: {}", normalized.temp_dir()))
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            field_label(ui, "RAM limit");
+            ui.add(
+                egui::Slider::new(&mut self.draft.ram_gib, MIN_RAM_GIB..=MAX_RAM_GIB)
+                    .suffix(" GiB"),
+            );
+            ui.label(
+                RichText::new("Upper bound for files stored on the RAM disk.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.checkbox(
+                &mut self.draft.autostart,
+                RichText::new("Start automatically when Windows starts").size(14.0).color(TEXT),
+            );
+            ui.add_space(14.0);
+            field_label(ui, "Extra fallback message (optional)");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.draft.fallback_message)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Shown after the standard fallback notice")
+                    .margin(Margin::same(10)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{}/{} characters",
+                    self.draft.fallback_message.chars().count(),
+                    MAX_FALLBACK_MESSAGE
+                ))
+                .size(11.5)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(14.0);
+        if let Err(error) = &validation {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x2a, 0x17, 0x17))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x7f, 0x1d, 0x1d)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(error).size(13.0).color(ERROR));
+                });
+            ui.add_space(12.0);
+        }
+        ui.horizontal(|ui| {
+            if primary_button(ui, validation.is_ok() && changed, "Save & apply").clicked() {
+                save_clicked = true;
+            }
+            if secondary_button(ui, changed, "Discard changes").clicked() {
+                discard_clicked = true;
+            }
+        });
+        if self.installed {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Applying settings stops and recreates the installed tasks. Start the RAM disk again afterwards.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        }
+        if save_clicked {
+            self.save_settings();
+        } else if discard_clicked {
+            self.draft = self.saved.clone();
+            self.notice = None;
+        }
+    }
+
+    fn setup(&mut self, ui: &mut egui::Ui) {
+        self.header(ui, "Setup", "Dependencies and Windows task integration.");
+        let mut check_clicked = false;
+        let mut install_clicked = false;
+        let mut uninstall_clicked = false;
+        card(ui, |ui| {
+            section_title(ui, "Dependencies");
+            ui.label(
+                RichText::new(
+                    "RAMDisk uses WinFsp Core and WinFsp-MemFs-Extended. Install both on this PC first; the setup copies the verified backend into Program Files.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+            dependency_row(ui, "WinFsp Core 2.2.26323.0", &self.winfsp_check);
+            dependency_row(ui, "MemFs Extended v3.5", &self.memfs_check);
+            ui.add_space(10.0);
+            field_label(ui, "MemFs backend path");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.backend)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"C:\Program Files\memefs\memefs-x64.exe")
+                    .margin(Margin::same(10)),
+            );
+            if let Err(error) = &self.memfs_check {
+                ui.label(RichText::new(error).size(11.5).color(ERROR));
+            }
+            if let Err(error) = &self.winfsp_check {
+                ui.label(RichText::new(error).size(11.5).color(ERROR));
+            }
+            ui.add_space(10.0);
+            if secondary_button(ui, true, "Check dependencies").clicked() {
+                check_clicked = true;
+            }
+        });
+        ui.add_space(14.0);
+        card(ui, |ui| {
+            section_title(ui, "Installation");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Status").size(13.0).color(MUTED));
+                pill(
+                    ui,
+                    if self.installed {
+                        "Installed"
+                    } else {
+                        "Not installed"
+                    },
+                    if self.installed { SUCCESS } else { MUTED },
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Install directory: {}",
+                    tasks::install_dir()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| r"Program Files\RAMDisk".into())
+                ))
+                .size(12.0)
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if self.installed {
+                ui.label(
+                    RichText::new(
+                        "Installing creates protected files under Program Files and schedules the mount and watchdog tasks. Uninstalling removes the tasks, restores original TEMP and TMP, and leaves installed files on disk.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+                ui.add_space(12.0);
+                if danger_button(ui, true, "Uninstall tasks").clicked() {
+                    uninstall_clicked = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Installing copies the executable and backend into Program Files, registers the mount and watchdog tasks, and starts the RAM disk.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
+                );
+                ui.add_space(12.0);
+                if primary_button(
+                    ui,
+                    self.dependencies_ready() && !self.backend.trim().is_empty(),
+                    "Install RAMDisk",
+                )
+                .clicked()
+                {
+                    install_clicked = true;
+                }
+                if !self.dependencies_ready() {
+                    ui.label(
+                        RichText::new("Resolve both dependency checks before installing.")
+                            .size(12.0)
+                            .color(WARNING),
+                    );
+                }
+            }
+        });
+        if check_clicked {
+            self.check_dependencies();
+        }
+        if install_clicked {
+            self.install();
+        }
+        if uninstall_clicked {
+            self.confirm = Some(Confirm::Uninstall);
+        }
+    }
+
+    fn confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = self.confirm else {
+            return;
+        };
+        let (title, message, action) = match confirm {
+            Confirm::Stop => (
+                "Stop RAM disk?",
+                "Stopping unmounts the drive and discards every file stored there. The watchdog restores your original TEMP and TMP settings. Continue?",
+                "Stop",
+            ),
+            Confirm::Uninstall => (
+                "Uninstall tasks?",
+                "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Installed files remain in Program Files.",
+                "Uninstall",
+            ),
+        };
+        let mut choice: Option<Confirm> = None;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new(message).size(13.0).color(TEXT));
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if danger_button(ui, true, action).clicked() {
+                        choice = Some(confirm);
+                    }
+                    if secondary_button(ui, true, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel || !open {
+            self.confirm = None;
+        }
+        if let Some(confirm) = choice {
+            self.confirm = None;
+            self.run_confirm(confirm);
+        }
+    }
+
+    fn page_ui(&mut self, ui: &mut egui::Ui) {
+        match self.page {
+            Page::Overview => self.overview(ui),
+            Page::Settings => self.settings(ui),
+            Page::Setup => self.setup(ui),
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::left("sidebar")
+            .exact_size(232.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(Margin::symmetric(16, 22)),
+            )
+            .show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(30, 26)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.page_ui(ui);
+                        ui.add_space(24.0);
+                    });
+            });
+        self.confirm_modal(&ctx);
+    }
+}
+
+pub fn run() -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RAMDisk")
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([880.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RAMDisk",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+    .map_err(|error| format!("GUI startup failed: {error}").into())
+}
+
+fn configure_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG;
+    visuals.window_fill = PANEL;
+    visuals.window_stroke = Stroke::new(1.0, BORDER);
+    visuals.faint_bg_color = PANEL;
+    visuals.extreme_bg_color = INPUT;
+    visuals.text_edit_bg_color = Some(INPUT);
+    visuals.weak_text_color = Some(MUTED);
+    visuals.hyperlink_color = ACCENT;
+    visuals.error_fg_color = ERROR;
+    visuals.warn_fg_color = WARNING;
+    visuals.window_corner_radius = CornerRadius::same(12);
+    let widgets = &mut visuals.widgets;
+    widgets.noninteractive.bg_fill = PANEL;
+    widgets.noninteractive.weak_bg_fill = PANEL;
+    widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.weak_bg_fill = WIDGET;
+        widget.bg_fill = INPUT;
+        widget.bg_stroke = Stroke::new(1.0, BORDER);
+        widget.fg_stroke = Stroke::new(1.0, TEXT);
+        widget.corner_radius = CornerRadius::same(8);
+    }
+    widgets.hovered.weak_bg_fill = HOVER;
+    widgets.hovered.bg_fill = HOVER;
+    widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x4d));
+    widgets.active.weak_bg_fill = HOVER;
+    widgets.active.bg_fill = HOVER;
+    widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    widgets.open.weak_bg_fill = HOVER;
+    widgets.open.bg_fill = HOVER;
+    ctx.all_styles_mut(move |style| {
+        style.visuals = visuals.clone();
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        style.spacing.interact_size = Vec2::new(40.0, 30.0);
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::proportional(22.0));
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(11.5));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(12.5));
+    });
+}
+
+fn wait_for(config: &Config, want_mounted: bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let present = Path::new(&config.root()).exists();
+        let mounted = present && Path::new(&config.ready_file()).is_file();
+        let state = if want_mounted { mounted } else { !present };
+        if state {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(18))
+        .show(ui, add)
+        .inner
+}
+
+fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, hint: &str) {
+    card(ui, |ui| {
+        ui.set_min_height(72.0);
+        field_label(ui, label);
+        ui.label(RichText::new(value).size(19.0).strong().color(TEXT));
+        ui.label(RichText::new(hint).size(11.5).color(MUTED));
+    });
+}
+
+fn section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(16.0).strong().color(TEXT));
+    ui.add_space(2.0);
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(MUTED));
+}
+
+fn status_dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(WIDGET)
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.5).strong().color(color));
+        });
+}
+
+fn notice_banner(ui: &mut egui::Ui, notice: &Notice) {
+    let (fg, bg, border) = match notice.kind {
+        NoticeKind::Info => (
+            ACCENT,
+            Color32::from_rgb(0x27, 0x20, 0x1a),
+            Color32::from_rgb(0x5b, 0x3d, 0x27),
+        ),
+        NoticeKind::Success => (
+            SUCCESS,
+            Color32::from_rgb(0x16, 0x28, 0x1e),
+            Color32::from_rgb(0x2c, 0x5d, 0x40),
+        ),
+        NoticeKind::Error => (
+            ERROR,
+            Color32::from_rgb(0x2a, 0x17, 0x17),
+            Color32::from_rgb(0x7f, 0x1d, 0x1d),
+        ),
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(11))
+        .show(ui, |ui| {
+            ui.label(RichText::new(&notice.text).size(13.0).color(fg));
+        });
+}
+
+fn dependency_row(ui: &mut egui::Ui, name: &str, result: &std::result::Result<(), String>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(name).size(13.0).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match result {
+            Ok(()) => pill(ui, "Ready", SUCCESS),
+            Err(_) => pill(ui, "Missing or mismatch", ERROR),
+        });
+    });
+}
+
+fn primary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(13.5).strong().color(ON_ACCENT))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(8)
+            .min_size(Vec2::new(96.0, 34.0)),
+    )
+}
+
+fn secondary_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(13.5).color(TEXT))
+            .fill(WIDGET)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(8)
+            .min_size(Vec2::new(96.0, 34.0)),
+    )
+}
+
+fn danger_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(13.5).strong().color(ERROR))
+            .fill(Color32::from_rgb(0x36, 0x1c, 0x1c))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(0x7f, 0x1d, 0x1d)))
+            .corner_radius(8)
+            .min_size(Vec2::new(96.0, 34.0)),
+    )
+}

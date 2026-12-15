@@ -70,6 +70,18 @@ pub fn apply_file(incoming: &Path) -> win::Result<()> {
     new_config.normalize();
     new_config.validate()?;
     let old_config = load()?;
+    if system_drive() == Some(new_config.drive_letter) {
+        return Err("The Windows system drive cannot be used for the RAM disk".into());
+    }
+    if new_config.drive_letter != old_config.drive_letter
+        && Path::new(&new_config.root()).try_exists()?
+    {
+        return Err(format!(
+            "{} is already in use. Choose another drive letter.",
+            new_config.root()
+        )
+        .into());
+    }
     let had_tasks = tasks::tasks_exist()?;
     if had_tasks {
         tasks::stop_and_remove_restoring(&old_config)?;

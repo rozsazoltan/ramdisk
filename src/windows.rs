@@ -23,19 +23,117 @@ extern "system" {
     fn SetInformationJobObject(job: Handle, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
     fn SendMessageTimeoutW(hwnd: Handle, msg: u32, wp: usize, lp: isize, flags: u32, timeout: u32, result: *mut usize) -> isize;
     fn MessageBoxW(hwnd: Handle, text: *const u16, caption: *const u16, style: u32) -> i32;
 }
+#[repr(C)]
+struct ShellExecuteInfoW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: Handle,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: Handle,
+    lp_id_list: *mut std::ffi::c_void,
+    lp_class: *const u16,
+    hkey_class: *mut std::ffi::c_void,
+    dw_hot_key: u32,
+    h_icon_or_monitor: Handle,
+    h_process: Handle,
+}
 #[link(name = "shell32")]
-extern "system" { fn IsUserAnAdmin() -> i32; }
-
+extern "system" {
+    fn IsUserAnAdmin() -> i32;
+    fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+    fn ShellExecuteW(hwnd: Handle, op: *const u16, file: *const u16, params: *const u16, directory: *const u16, show: i32) -> Handle;
+}
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(Some(0)).collect() }
+pub fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
 pub fn detach_console() { unsafe { FreeConsole(); } }
+pub fn message_box(title: &str, message: &str) {
+    let msg = wide(message);
+    let caption = wide(title);
+    unsafe { MessageBoxW(ptr::null_mut(), msg.as_ptr(), caption.as_ptr(), 0x10 | 0x10000); }
+}
+fn quote_argument(argument: &str) -> String {
+    if !argument.is_empty() && !argument.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return argument.to_string();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in argument.chars() {
+        if c == '\\' {
+            backslashes += 1;
+        } else if c == '"' {
+            quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+            quoted.push('"');
+            backslashes = 0;
+        } else {
+            quoted.push_str(&"\\".repeat(backslashes));
+            backslashes = 0;
+            quoted.push(c);
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+// Runs the installed controller elevated with UAC and waits for it to finish.
+pub fn run_elevated(args: &[&str]) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let file = wide(&exe.to_string_lossy());
+    let parameters = args.iter().map(|arg| quote_argument(arg)).collect::<Vec<_>>().join(" ");
+    let params = wide(&parameters);
+    let verb = wide("runas");
+    let mut info: ShellExecuteInfoW = unsafe { mem::zeroed() };
+    info.cb_size = mem::size_of::<ShellExecuteInfoW>() as u32;
+    info.f_mask = 0x0000_0040; // SEE_MASK_NOCLOSEPROCESS
+    info.lp_verb = verb.as_ptr();
+    info.lp_file = file.as_ptr();
+    info.lp_parameters = params.as_ptr();
+    info.n_show = 0; // SW_HIDE
+    let started = unsafe { ShellExecuteExW(&mut info) };
+    if started == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(1223) {
+            return Err("Elevation was cancelled".into());
+        }
+        return Err(format!("Could not start elevated RAMDisk helper: {error}").into());
+    }
+    if info.h_process.is_null() {
+        return Err("Elevated helper returned no process handle".into());
+    }
+    unsafe { WaitForSingleObject(info.h_process, 0xffff_ffff); }
+    let mut code = 0u32;
+    let read = unsafe { GetExitCodeProcess(info.h_process, &mut code) };
+    unsafe { CloseHandle(info.h_process); }
+    if read == 0 {
+        return Err(format!("Could not read elevated helper exit code: {}", io::Error::last_os_error()).into());
+    }
+    if code != 0 {
+        return Err(format!("Elevated operation failed (exit code {code}). Run the same command in an elevated terminal for details.").into());
+    }
+    Ok(())
+}
+pub fn open_folder(path: &str) -> Result<()> {
+    let verb = wide("open");
+    let target = wide(path);
+    let result = unsafe { ShellExecuteW(ptr::null_mut(), verb.as_ptr(), target.as_ptr(), ptr::null(), ptr::null(), 1) };
+    if result as isize <= 32 {
+        return Err(format!("Could not open {path}").into());
+    }
+    Ok(())
+}
 pub fn require_admin() -> Result<()> {
-    if unsafe { IsUserAnAdmin() } == 0 { return Err("Run from an elevated terminal".into()); }
+    if !is_admin() { return Err("Run from an elevated terminal".into()); }
     Ok(())
 }
 pub fn system_tool(name: &str) -> Result<Command> {
@@ -95,3 +193,13 @@ impl Job {
     }
 }
 impl Drop for Job { fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseHandle(self.0); } } } }
+#[cfg(test)]
+mod tests {
+    use super::quote_argument;
+    #[test]
+    fn quotes_elevated_arguments_for_windows_command_line() {
+        assert_eq!(quote_argument("start"), "start");
+        assert_eq!(quote_argument(r"C:\my tools\cfg.json"), r#""C:\my tools\cfg.json""#);
+        assert_eq!(quote_argument(r#"a \"quoted" value"#), r#""a \\\"quoted\" value""#);
+    }
+}

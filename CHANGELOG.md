@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Lightweight egui desktop interface launched by default when `ramdisk.exe` is
+  started without arguments, with Overview, Settings and Setup pages that
+  perform privileged actions through UAC-elevated CLI helpers.
 - Configurable drive letter, temp folder name, RAM size, autostart and optional
   extra fallback message in `%ProgramData%\RAMDisk\config.json`, with `config`
   and privileged `apply <config.json>` CLI commands.
@@ -19,6 +22,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Validate the target drive before applying settings stops existing tasks.
 - Preserve the original user `TEMP` and `TMP` registry values and restore them
   on fallback or watchdog recovery without overwriting later user edits.
 

@@ -40,6 +40,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Copy the verified WinFsp user-mode DLL into the protected runtime folder so
+  MemFs can load it and start instead of crashing with `0xc06d007e`.
 - Validate the target drive and redirect folder paths before applying settings
   stops existing tasks, and restore redirected folders during elevated cleanup
   and manual `restore`.

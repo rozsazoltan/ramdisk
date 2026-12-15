@@ -56,12 +56,14 @@ const ADMIN_SIDS: [&str; 3] = [
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
 ];
 
-const RUNTIME_ENTRIES: [&str; 8] = [
+const RUNTIME_ENTRIES: [&str; 10] = [
     "ramdisk.exe",
     "memefs-x64.exe",
+    "winfsp-x64.dll",
     "manifest.json",
     "ramdisk.exe.tmp",
     "memefs-x64.exe.tmp",
+    "winfsp-x64.dll.tmp",
     "manifest.json.tmp",
     "mount-task.xml",
     "watch-task.xml",
@@ -980,6 +982,11 @@ pub fn write_runtime_backend(app_dir: &Path, bytes: &[u8]) -> Result<()> {
     write_protected_file(&dir.join("memefs-x64.exe"), bytes)
 }
 
+pub fn write_runtime_winfsp_dll(app_dir: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = runtime_dir_for(app_dir);
+    write_protected_file(&dir.join("winfsp-x64.dll"), bytes)
+}
+
 pub fn runtime_present() -> bool {
     runtime_dir().map(|dir| dir.is_dir()).unwrap_or(false)
 }
@@ -1006,10 +1013,14 @@ pub fn runtime_ready() -> bool {
     }
     let exe = dir.join("ramdisk.exe");
     let backend = dir.join("memefs-x64.exe");
-    if verify_existing_file(&exe, true).is_err() || verify_existing_file(&backend, true).is_err() {
+    let winfsp = dir.join("winfsp-x64.dll");
+    if verify_existing_file(&exe, true).is_err()
+        || verify_existing_file(&backend, true).is_err()
+        || verify_existing_file(&winfsp, true).is_err()
+    {
         return false;
     }
-    dependencies::memfs_status(&backend).is_ok()
+    dependencies::memfs_status(&backend).is_ok() && dependencies::winfsp_dll_status(&winfsp).is_ok()
 }
 
 pub fn verify_controller_for_elevation() -> Result<PathBuf> {
@@ -1056,6 +1067,7 @@ mod tests {
     #[test]
     fn only_expected_managed_names_are_allowed() {
         assert!(is_allowed_runtime_entry("memefs-x64.exe"));
+        assert!(is_allowed_runtime_entry("winfsp-x64.dll"));
         assert!(is_allowed_runtime_entry("MANIFEST.JSON"));
         assert!(!is_allowed_runtime_entry("foreign.txt"));
         assert!(is_allowed_app_entry("unins000.exe"));

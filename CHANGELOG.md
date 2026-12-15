@@ -44,8 +44,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Pass the drive-letter mount point (`R:`) to MemFs instead of `\\.\R:`, fixing
-  mount failures after the bundled WinFsp DLL loads.
+- Pass the drive-letter mount point (`R:`) to MemFs instead of `\\.\R:`, and
+  grant the user access without changing the RAM folder owner (which failed
+  with `icacls` error 1307 and aborted mounting after `R:\Temp` creation).
 - Run GUI Start, Stop, Repair/Install, Uninstall, Save & apply and WinFsp
   actions in background threads with a loading indicator instead of freezing
   the window, and detect protected SYSTEM tasks from a standard user session.

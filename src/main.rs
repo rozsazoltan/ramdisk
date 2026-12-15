@@ -13,6 +13,8 @@ mod tasks;
 mod dependencies;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod gui;
 
 #[cfg(windows)]
 fn main() {
@@ -28,6 +30,12 @@ fn run() -> windows::Result<()> {
     use std::env;
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args) {
+        Ok(Command::Gui) => {
+            windows::detach_console();
+            if let Err(error) = gui::run() {
+                windows::message_box("RAMDisk", &format!("RAMDisk could not start: {error}"));
+            }
+        }
         Ok(Command::Version) => println!("ramdisk {}", env!("CARGO_PKG_VERSION")),
         Ok(Command::Dependencies(path)) => dependencies::check(path.as_deref())?,
         Ok(Command::Config) => settings::print()?,
@@ -55,7 +63,7 @@ fn run() -> windows::Result<()> {
 
 #[cfg(windows)]
 fn help() {
-    println!("ramdisk {}\n  dependencies [memefs-exe]\n  config\n  apply <config.json>\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
+    println!("ramdisk {}\n  gui\n  dependencies [memefs-exe]\n  config\n  apply <config.json>\n  install [memefs-exe]\n  status\n  start\n  stop\n  restore\n  uninstall\n  --version", env!("CARGO_PKG_VERSION"));
 }
 
 #[cfg(not(windows))]

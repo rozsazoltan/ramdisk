@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Gui,
     Help,
     Version,
     Dependencies(Option<PathBuf>),
@@ -20,7 +21,8 @@ pub enum Command {
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
     match args {
-        [] => Ok(Command::Help),
+        [] => Ok(Command::Gui),
+        [cmd] if cmd == "gui" => Ok(Command::Gui),
         [cmd] if cmd == "--help" => Ok(Command::Help),
         [cmd] if cmd == "--version" => Ok(Command::Version),
         [cmd] if cmd == "dependencies" => Ok(Command::Dependencies(None)),
@@ -53,7 +55,8 @@ mod tests {
 
     #[test]
     fn parses_every_command() {
-        assert_eq!(parse(&args(&[])), Ok(Command::Help));
+        assert_eq!(parse(&args(&[])), Ok(Command::Gui));
+        assert_eq!(parse(&args(&["gui"])), Ok(Command::Gui));
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
         assert_eq!(parse(&args(&["--version"])), Ok(Command::Version));
         assert_eq!(

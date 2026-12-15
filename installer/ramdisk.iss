@@ -25,4 +25,4 @@ WizardStyle=modern
 Source: "{#ExecutablePath}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\RAMDisk"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--help"
+Name: "{group}\RAMDisk"; Filename: "{app}\{#MyAppExeName}"

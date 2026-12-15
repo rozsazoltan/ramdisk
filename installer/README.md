@@ -1,9 +1,15 @@
 # Windows preview installer
 
-The setup installs the CLI for the current user, with a selectable directory,
-Start menu entry, and uninstaller. It does not install WinFsp, MemFs Extended,
-or scheduled tasks, and it does not change `TEMP` or `TMP`. It does not require
-administrator access. Use a disposable VM to test setup and removal.
+The setup requires administrator access and installs the desktop app and CLI
+for all users into an administrator-protected local NTFS folder. It defaults to
+`%ProgramFiles%\RAMDisk` and allows choosing another protected folder. A Start
+menu entry and uninstaller are included. The setup does not install WinFsp,
+MemFs Extended, or scheduled tasks, and it does not change `TEMP` or `TMP`.
+Use Setup inside the app to select the backend and install the protected
+`runtime` folder and tasks. The uninstaller removes the installed controller
+and uninstaller; remove RAMDisk tasks in Setup before uninstalling, and remove
+the runtime folder manually if desired. Use a disposable VM to test setup and
+removal.
 
 ## Release from GitHub Actions
 

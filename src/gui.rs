@@ -79,6 +79,8 @@ enum Confirm {
 
 struct Status {
     installed: bool,
+    tasks: bool,
+    needs_repair: bool,
     present: bool,
     mounted: bool,
     admin: bool,
@@ -100,6 +102,8 @@ pub struct App {
     saved: Config,
     draft: Config,
     installed: bool,
+    tasks: bool,
+    needs_repair: bool,
     present: bool,
     mounted: bool,
     notice: Option<Notice>,
@@ -118,6 +122,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_style(&cc.egui_ctx);
         let backend = dependencies::default_backend()
+            .ok()
+            .filter(|path| path.is_file())
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let saved = settings::load().unwrap_or_else(|_| Config::default());
@@ -127,6 +133,8 @@ impl App {
             draft: saved.clone(),
             saved,
             installed: false,
+            tasks: false,
+            needs_repair: false,
             present: false,
             mounted: false,
             notice: None,
@@ -135,10 +143,7 @@ impl App {
             winfsp_check: Err("Not checked yet".into()),
             backend,
             admin: win::is_admin(),
-            system_drive: env::var("SystemDrive")
-                .ok()
-                .and_then(|value| value.chars().next())
-                .map(|value| value.to_ascii_uppercase()),
+            system_drive: win::system_drive(),
             status_rx: None,
             deps_rx: None,
             winfsp_job: None,
@@ -219,6 +224,8 @@ impl App {
             Some(Ok(Some(status))) => {
                 self.status_rx = None;
                 self.installed = status.installed;
+                self.tasks = status.tasks;
+                self.needs_repair = status.needs_repair;
                 self.present = status.present;
                 self.mounted = status.mounted;
                 self.admin = status.admin;
@@ -340,7 +347,7 @@ impl App {
         match win::run_elevated(&["uninstall"]) {
             Ok(()) => {
                 self.notice = Some(Notice::success(
-                    "Tasks removed. Original TEMP and TMP settings were restored; installed files remain in Program Files.",
+                    "Tasks removed. Original TEMP and TMP settings were restored; runtime files remain in the protected application folder.",
                 ));
                 self.sync_from_disk();
             }
@@ -353,12 +360,18 @@ impl App {
     fn install(&mut self) {
         let backend = self.backend.trim().to_string();
         if backend.is_empty() {
-            self.notice = Some(Notice::error("Enter the path to memefs-x64.exe"));
+            self.notice = Some(Notice::error(
+                "Select memefs-x64.exe using ... -> Browse.",
+            ));
             return;
         }
         match win::run_elevated(&["install", &backend]) {
             Ok(()) => {
                 let ready = wait_for(&self.saved, true);
+                if let Ok(path) = tasks::managed_backend() {
+                    self.backend = path.to_string_lossy().into_owned();
+                }
+                self.check_dependencies_async();
                 self.notice = Some(if ready {
                     Notice::success("RAMDisk installed and started.")
                 } else {
@@ -370,6 +383,7 @@ impl App {
             }
             Err(error) => {
                 self.notice = Some(Notice::error(error.to_string()));
+                self.sync_from_disk();
             }
         }
     }
@@ -424,7 +438,11 @@ impl App {
         if self.status_rx.is_some() {
             ("Checking...", ACCENT)
         } else if !self.installed {
-            ("Not set up", MUTED)
+            if self.needs_repair {
+                ("Needs repair", WARNING)
+            } else {
+                ("Not set up", MUTED)
+            }
         } else if self.mounted {
             ("Running", SUCCESS)
         } else if self.present {
@@ -502,9 +520,13 @@ impl App {
                 .color(MUTED),
             );
             ui.label(
-                RichText::new(settings::config_path().to_string_lossy())
-                    .size(10.5)
-                    .color(MUTED),
+                RichText::new(
+                    settings::config_path()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| r"%ProgramData%\RAMDisk\config.json".into()),
+                )
+                .size(10.5)
+                .color(MUTED),
             );
             ui.add_space(4.0);
         });
@@ -542,10 +564,15 @@ impl App {
                     "Checking status",
                     "Reading the current RAM disk and task state...",
                 )
+            } else if !self.installed && self.needs_repair {
+                (
+                    "Installation needs repair",
+                    "Open Setup and choose Repair RAMDisk to validate and restore the protected runtime files and tasks.",
+                )
             } else if !self.installed {
                 (
                     "Not set up yet",
-                    "Install WinFsp and MemFs, then open Setup to install the RAM disk tasks.",
+                    "Install WinFsp and select MemFs, then open Setup to install the RAM disk tasks.",
                 )
             } else if self.mounted {
                 (
@@ -823,11 +850,14 @@ impl App {
         } else {
             None
         };
-        let uninstall_winfsp_enabled =
-            !busy && self.winfsp_check.is_ok() && !self.installed && !self.present;
+        let uninstall_winfsp_enabled = !busy
+            && self.winfsp_check.is_ok()
+            && !self.installed
+            && !self.present
+            && !self.tasks;
         let installed = self.installed;
         let present = self.present;
-        let mut check_clicked = false;
+        let tasks = self.tasks;
         let mut install_clicked = false;
         let mut uninstall_clicked = false;
         let mut pick_backend = false;
@@ -836,7 +866,7 @@ impl App {
             section_title(ui, "Dependencies");
             ui.label(
                 RichText::new(
-                    "RAMDisk uses WinFsp Core and WinFsp-MemFs-Extended. Install both on this PC first; the setup copies the verified backend into Program Files.",
+                    "RAMDisk uses WinFsp Core and WinFsp-MemFs-Extended. Install WinFsp and select the verified memefs-x64.exe; RAMDisk copies it into the protected runtime folder inside the application folder.",
                 )
                 .size(13.0)
                 .color(MUTED),
@@ -847,6 +877,8 @@ impl App {
                 "WinFsp Core 2.2.26323.0",
                 winfsp_pending,
                 &self.winfsp_check,
+                "Missing or mismatch",
+                ERROR,
                 |ui| {
                     ui.set_min_width(220.0);
                     ui.set_max_width(240.0);
@@ -858,7 +890,7 @@ impl App {
                         winfsp_action = Some(false);
                         ui.close();
                     }
-                    if installed || present {
+                    if installed || present || tasks {
                         ui.label(
                             RichText::new(
                                 "Remove RAMDisk tasks and stop the drive before uninstalling WinFsp.",
@@ -881,55 +913,45 @@ impl App {
                 "MemFs Extended v3.5",
                 deps_checking.then_some("Checking..."),
                 &self.memfs_check,
+                "Missing",
+                WARNING,
                 |ui| {
                     ui.set_min_width(220.0);
                     ui.set_max_width(240.0);
-                    if menu_item(ui, !busy, "Select executable...") {
+                    if menu_item(ui, !busy, "Browse...") {
                         pick_backend = true;
                         ui.close();
                     }
                     ui.label(
                         RichText::new(
-                            "Choose memefs-x64.exe; the path field below shows the current file.",
+                            "RAMDisk copies the selected executable into its protected runtime folder.",
                         )
                         .size(11.0)
                         .color(MUTED),
                     );
                 },
             );
-            ui.add_space(10.0);
-            field_label(ui, "MemFs backend path");
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 112.0).max(160.0);
-                let response = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.backend)
-                        .desired_width(width)
-                        .hint_text(r"C:\Program Files\memefs\memefs-x64.exe")
-                        .margin(Margin::same(10)),
-                );
-                if response.changed() {
-                    self.memfs_check =
-                        Err("Path changed. Run Check dependencies to verify the new file.".into());
-                }
-                if secondary_button(ui, !busy, "Browse...").clicked() {
-                    pick_backend = true;
-                }
-            });
             if !deps_checking && winfsp_job.is_none() {
-                if let Err(error) = &self.memfs_check {
-                    ui.label(RichText::new(error).size(11.5).color(ERROR));
+                ui.add_space(8.0);
+                if self.memfs_check.is_err() {
+                    ui.label(
+                        RichText::new("Select memefs-x64.exe using ... -> Browse.")
+                            .size(12.0)
+                            .color(WARNING),
+                    );
                 }
                 if let Err(error) = &self.winfsp_check {
                     ui.label(RichText::new(error).size(11.5).color(ERROR));
                 }
             }
-            ui.add_space(10.0);
-            if secondary_button(ui, !busy, "Check dependencies").clicked() {
-                check_clicked = true;
-            }
         });
         ui.add_space(14.0);
+        let app_dir = tasks::install_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "Unavailable".into());
+        let runtime_dir = tasks::runtime_dir()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "Unavailable".into());
         card(ui, |ui| {
             section_title(ui, "Installation");
             ui.horizontal(|ui| {
@@ -938,26 +960,28 @@ impl App {
                     ("Checking...", ACCENT)
                 } else if self.installed {
                     ("Installed", SUCCESS)
+                } else if self.needs_repair {
+                    ("Needs repair", WARNING)
                 } else {
                     ("Not installed", MUTED)
                 };
                 pill(ui, label, color);
             });
             ui.label(
-                RichText::new(format!(
-                    "Install directory: {}",
-                    tasks::install_dir()
-                        .map(|path| path.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| r"Program Files\RAMDisk".into())
-                ))
-                .size(12.0)
-                .color(MUTED),
+                RichText::new(format!("Install directory: {app_dir}"))
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.label(
+                RichText::new(format!("Runtime folder: {runtime_dir}"))
+                    .size(12.0)
+                    .color(MUTED),
             );
             ui.add_space(10.0);
             if self.installed {
                 ui.label(
                     RichText::new(
-                        "Installing creates protected files under Program Files and schedules the mount and watchdog tasks. Uninstalling removes the tasks, restores original TEMP and TMP, and leaves installed files on disk.",
+                        "The controller and verified backend are stored in the protected runtime folder, with the mount and watchdog tasks registered. Uninstalling removes the tasks, restores original TEMP and TMP, and leaves runtime files on disk.",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -967,9 +991,19 @@ impl App {
                     uninstall_clicked = true;
                 }
             } else {
+                if self.needs_repair {
+                    ui.label(
+                        RichText::new(
+                            "A previous installation is incomplete or needs repair. Managed files are validated and restored automatically.",
+                        )
+                        .size(12.0)
+                        .color(WARNING),
+                    );
+                    ui.add_space(8.0);
+                }
                 ui.label(
                     RichText::new(
-                        "Installing copies the executable and backend into Program Files, registers the mount and watchdog tasks, and starts the RAM disk.",
+                        "Installing copies the controller and verified backend into the protected runtime folder inside the application folder, registers the mount and watchdog tasks, and starts the RAM disk. Interrupted installations are repaired automatically.",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -978,7 +1012,12 @@ impl App {
                 let can_install = !busy
                     && self.dependencies_ready()
                     && !self.backend.trim().is_empty();
-                if primary_button(ui, can_install, "Install RAMDisk").clicked() {
+                let action = if self.needs_repair {
+                    "Repair RAMDisk"
+                } else {
+                    "Install RAMDisk"
+                };
+                if primary_button(ui, can_install, action).clicked() {
                     install_clicked = true;
                 }
                 if busy {
@@ -1017,9 +1056,6 @@ impl App {
             Some(false) => self.confirm = Some(Confirm::WinFspUninstall),
             None => {}
         }
-        if check_clicked {
-            self.check_dependencies_async();
-        }
         if install_clicked {
             self.install();
         }
@@ -1040,7 +1076,7 @@ impl App {
             ),
             Confirm::Uninstall => (
                 "Uninstall tasks?",
-                "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Installed files remain in Program Files.",
+                "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Runtime files remain in the protected application folder.",
                 "Uninstall",
             ),
             Confirm::WinFspUninstall => (
@@ -1208,10 +1244,14 @@ fn configure_style(ctx: &egui::Context) {
 }
 
 fn read_status(config: &Config) -> Status {
-    let installed = tasks::tasks_exist().unwrap_or(false);
+    let tasks = tasks::tasks_exist().unwrap_or(false);
+    let runtime_present = tasks::runtime_present();
+    let runtime_ready = tasks::runtime_ready();
     let present = Path::new(&config.root()).exists();
     Status {
-        installed,
+        installed: tasks && runtime_ready,
+        tasks,
+        needs_repair: tasks || (runtime_present && !runtime_ready),
         present,
         mounted: present && Path::new(&config.ready_file()).is_file(),
         admin: win::is_admin(),
@@ -1221,7 +1261,7 @@ fn read_status(config: &Config) -> Status {
 fn read_dependencies(backend: &str) -> DependencyStatus {
     let path = PathBuf::from(backend.trim());
     let memfs = if path.as_os_str().is_empty() {
-        Err("Enter the path to memefs-x64.exe".into())
+        Err("Select memefs-x64.exe using ... -> Browse.".into())
     } else {
         dependencies::memfs_status(&path)
     };
@@ -1324,6 +1364,8 @@ fn dependency_row(
     name: &str,
     pending: Option<&str>,
     result: &std::result::Result<(), String>,
+    missing_label: &str,
+    missing_color: Color32,
     menu: impl FnOnce(&mut egui::Ui),
 ) {
     ui.horizontal(|ui| {
@@ -1335,7 +1377,7 @@ fn dependency_row(
             } else {
                 match result {
                     Ok(()) => pill(ui, "Ready", SUCCESS),
-                    Err(_) => pill(ui, "Missing or mismatch", ERROR),
+                    Err(_) => pill(ui, missing_label, missing_color),
                 }
             }
         });

@@ -17,13 +17,26 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- `install` without a path now uses `%ProgramFiles%\memefs\memefs-x64.exe`
-  instead of a developer-specific location.
+- Store the controller, verified MemFs backend and manifest in the protected
+  `runtime` folder inside the application folder instead of hardcoding
+  `%ProgramFiles%\RAMDisk`, with manifest-checked repair of interrupted installs.
+- Make the Windows installer elevated per-machine with `%ProgramFiles%\RAMDisk`
+  as default and administrator-protected ACLs; reject unsafe custom folders and
+  unknown files instead of overwriting them.
+- Simplify Setup MemFs selection to a warning plus the `...` → `Browse...`
+  menu, removing the editable path field and separate check button.
+- `install` without a path now uses the managed runtime backend or
+  `%ProgramFiles%\memefs\memefs-x64.exe` instead of a developer-specific location.
 - Watchdog messaging and TEMP restoration follow the configured RAM temp path
   and append the optional fallback message.
 
 ### Fixed
 
+- Protect elevated helpers against untrusted source executables and mismatched
+  over-the-shoulder Windows accounts, and copy the backend from a locked handle
+  verified by SHA-256 with a size limit.
+- Resolve protected configuration paths with Windows known-folder APIs and
+  protect `%ProgramData%\RAMDisk` and its config file.
 - Avoid creating a console for GUI launches and enable Windows clipboard support.
 - Show elevated helper errors, verify the backend before task creation and
   write Task Scheduler XML as UTF-16LE with a byte order mark.

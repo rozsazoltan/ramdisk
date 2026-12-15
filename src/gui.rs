@@ -581,12 +581,15 @@ impl App {
             return;
         }
         let arg = path.to_string_lossy().into_owned();
-        let had_tasks = self.installed;
+        let had_tasks = self.tasks;
+        let folders_only = self.saved.differs_only_in_redirect_folders(&next);
         self.spawn_job(JobKind::Apply, move || {
             let result = win::run_elevated(&["apply", &arg]);
             let _ = fs::remove_file(&path);
             match result {
-                Ok(()) => Notice::success(if had_tasks {
+                Ok(()) => Notice::success(if had_tasks && folders_only {
+                    "Folder settings saved. The watchdog is reconciling changes without stopping the RAM disk; busy folders will retry."
+                } else if had_tasks {
                     "Settings applied. Installed tasks were recreated in the stopped state; start the RAM disk to use the new settings."
                 } else {
                     "Settings saved."
@@ -920,6 +923,7 @@ impl App {
         normalized.normalize();
         let validation = crate::redirects::validate_config(&normalized);
         let changed = normalized != self.saved;
+        let folders_only = self.saved.differs_only_in_redirect_folders(&normalized);
         let busy = self.busy();
         let mut add_clicked = false;
         let mut remove: Option<usize> = None;
@@ -1003,7 +1007,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Select profiles, choose Save & apply, then Start. Applying stops the disk; volatile files are lost, and existing contents are not copied.",
+                    "Choose Save & apply after selecting profiles. Folder-only changes apply live; other settings changes stop the disk and lose volatile files.",
                 )
                 .size(12.0)
                 .color(WARNING),
@@ -1075,7 +1079,7 @@ impl App {
             section_title(ui, "Important");
             ui.label(
                 RichText::new(
-                    "Files created in a redirected folder exist only on the RAM disk and disappear when it stops or Windows restarts. Close programs using a folder before enabling or removing it. System folders and whole user profile folders are refused.",
+                    "Original folder contents stay on disk and return when redirection is removed. Changes made while redirected are volatile and are not copied to the original folder. The watchdog retries busy folders; close programs using them to finish. System folders and whole user profile folders are refused.",
                 )
                 .size(13.0)
                 .color(MUTED),
@@ -1113,7 +1117,11 @@ impl App {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Applying folder changes stops and recreates the installed tasks after restoring current redirects. Start the RAM disk again afterwards.",
+                    if folders_only {
+                        "These folder-only changes apply live without stopping the RAM disk. Busy folders are retried by the watchdog."
+                    } else {
+                        "Folder-only changes apply live. Other settings changes stop and recreate the installed tasks; start the RAM disk again afterwards."
+                    },
                 )
                 .size(12.0)
                 .color(MUTED),
@@ -1295,7 +1303,7 @@ impl App {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Applying settings stops and recreates the installed tasks. Start the RAM disk again afterwards.",
+                    "Folder-only changes apply live. Other settings changes stop and recreate the installed tasks; start the RAM disk again afterwards.",
                 )
                 .size(12.0)
                 .color(MUTED),

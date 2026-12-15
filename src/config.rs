@@ -12,6 +12,7 @@ pub const MAX_RAM_GIB: u32 = 128;
 pub const MAX_FALLBACK_MESSAGE: usize = 500;
 pub const MAX_REDIRECT_FOLDERS: usize = 32;
 pub const MAX_REDIRECT_PATH: usize = 1024;
+const MAX_PENDING_REDIRECT_RESTORES: usize = 256;
 
 const RESERVED_FOLDERS: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -28,6 +29,7 @@ pub struct Config {
     pub statistics_csv: bool,
     pub fallback_message: String,
     pub redirect_folders: Vec<String>,
+    pub pending_redirect_restore: Vec<String>,
 }
 
 impl Default for Config {
@@ -40,6 +42,7 @@ impl Default for Config {
             statistics_csv: false,
             fallback_message: String::new(),
             redirect_folders: Vec::new(),
+            pending_redirect_restore: Vec::new(),
         }
     }
 }
@@ -97,6 +100,13 @@ pub fn normalize_redirect_folder(input: &str) -> Result<String, String> {
     ))
 }
 
+pub fn same_redirect_folder(first: &str, second: &str) -> bool {
+    match (normalize_redirect_folder(first), normalize_redirect_folder(second)) {
+        (Ok(first), Ok(second)) => first.eq_ignore_ascii_case(&second),
+        _ => false,
+    }
+}
+
 fn redirect_paths_nested(first: &str, second: &str) -> bool {
     let first = first.to_ascii_lowercase();
     let second = second.to_ascii_lowercase();
@@ -128,6 +138,17 @@ fn valid_folder(folder: &str) -> Result<(), String> {
 }
 
 impl Config {
+    pub fn same_except_redirect_folders(&self, other: &Self) -> bool {
+        let mut comparable = self.clone();
+        comparable.redirect_folders = other.redirect_folders.clone();
+        comparable.pending_redirect_restore = other.pending_redirect_restore.clone();
+        comparable == *other
+    }
+
+    pub fn differs_only_in_redirect_folders(&self, other: &Self) -> bool {
+        self.redirect_folders != other.redirect_folders && self.same_except_redirect_folders(other)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.drive_letter.is_ascii_uppercase() {
             return Err("Drive letter must be A-Z".into());
@@ -169,6 +190,19 @@ impl Config {
             }
             normalized.push(folder);
         }
+        if self.pending_redirect_restore.len() > MAX_PENDING_REDIRECT_RESTORES {
+            return Err(format!(
+                "At most {MAX_PENDING_REDIRECT_RESTORES} pending folder restores are allowed"
+            ));
+        }
+        let mut pending = Vec::with_capacity(self.pending_redirect_restore.len());
+        for folder in &self.pending_redirect_restore {
+            let folder = normalize_redirect_folder(folder)?;
+            if pending.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&folder)) {
+                return Err(format!("Duplicate pending folder restore: {folder}"));
+            }
+            pending.push(folder);
+        }
         Ok(())
     }
 
@@ -179,6 +213,9 @@ impl Config {
         self.redirect_folders = self
             .redirect_folders
             .iter()
+            .map(|folder| normalize_redirect_folder(folder).unwrap_or_else(|_| folder.trim().to_string()))
+            .collect();
+        self.pending_redirect_restore = self.pending_redirect_restore.iter()
             .map(|folder| normalize_redirect_folder(folder).unwrap_or_else(|_| folder.trim().to_string()))
             .collect();
     }
@@ -278,6 +315,28 @@ mod tests {
     }
 
     #[test]
+    fn identifies_folder_only_settings_changes() {
+        let old = Config {
+            redirect_folders: vec![r"C:\Cache".into()],
+            ..Config::default()
+        };
+        let next = Config {
+            redirect_folders: vec![r"D:\Cache".into()],
+            ..old.clone()
+        };
+        assert!(old.differs_only_in_redirect_folders(&next));
+        assert!(old.same_except_redirect_folders(&next));
+        assert!(!old.differs_only_in_redirect_folders(&old));
+
+        let changed_mount = Config {
+            ram_gib: old.ram_gib + 1,
+            ..next.clone()
+        };
+        assert!(!old.same_except_redirect_folders(&changed_mount));
+        assert!(!old.differs_only_in_redirect_folders(&changed_mount));
+    }
+
+    #[test]
     fn rejects_unsafe_settings() {
         let mut config = Config::default();
         for folder in [
@@ -308,6 +367,23 @@ mod tests {
         assert_eq!(config.drive_letter, 'R');
         assert_eq!(config.temp_folder, "Temp");
         assert!(config.autostart);
+    }
+
+    #[test]
+    fn pending_redirect_restores_roundtrip_and_reject_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "ramdisk-config-pending-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let mut config = Config::default();
+        config.pending_redirect_restore = vec![r"C:\OldCache".into()];
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        config.pending_redirect_restore.push(r"c:\oldcache\".into());
+        assert!(config.validate().is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

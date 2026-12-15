@@ -35,6 +35,16 @@ try {
         }
         $valid = & $script -Mode ValidateTag -Tag v2026.1.3
         if ($LASTEXITCODE -ne 0 -or $valid -ne '2026.1.3') { throw "Tag validation failed: $valid" }
+        & git -c core.editor=true tag -a v2026.12.0 -m test
+        if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
+        [IO.File]::WriteAllText((Join-Path $temp 'Cargo.toml'), "[package]`r`nname = `"ramdisk`"`r`nversion = `"2026.12.0`"`r`n")
+        [IO.File]::WriteAllText((Join-Path $temp 'Cargo.lock'), "[[package]]`r`nname = `"ramdisk`"`r`nversion = `"2026.12.0`"`r`n")
+        $crlf = & $script -Mode Prepare -UtcDate ([datetime]'2026-12-13T00:00:00Z')
+        if ($LASTEXITCODE -ne 0 -or $crlf -ne '2026.12.1') { throw "CRLF result wrong: $crlf" }
+        foreach ($file in 'Cargo.toml', 'Cargo.lock') {
+            $text = [IO.File]::ReadAllText((Join-Path $temp $file))
+            if (-not $text.Contains("version = `"2026.12.1`"`r`n")) { throw "$file was not updated with CRLF preserved." }
+        }
     } finally {
         Pop-Location
     }

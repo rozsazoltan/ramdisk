@@ -63,7 +63,7 @@ foreach ($existingTag in $tags) {
 }
 $version = "$prefix$($maximum + 1)"
 if ($maximum -ge 65535) { throw "Next patch exceeds Windows version limit for $prefix" }
-$updatedManifest = [regex]::Replace($manifest, '(?m)^version = "[^"]+"$', "version = `"$version`"")
+$updatedManifest = [regex]::Replace($manifest, '(?m)^version = "[^"]+"(\r?)$', "version = `"$version`"`${1}")
 $updatedLock = [regex]::Replace($lock, '(?ms)(^\[\[package\]\]\s+name = "ramdisk"\s+version = ")[^"]+(")', "`${1}$version`$2")
 [IO.File]::WriteAllText($manifestPath, $updatedManifest)
 [IO.File]::WriteAllText($lockPath, $updatedLock)

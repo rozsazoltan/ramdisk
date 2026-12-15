@@ -44,6 +44,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Create redirect targets inside the existing RAM disk Folders directory
+  without requesting permission to create directories at the drive root.
 - Pass the drive-letter mount point (`R:`) to MemFs instead of `\\.\R:`, and
   grant the user access without changing the RAM folder owner (which failed
   with `icacls` error 1307 and aborted mounting after `R:\Temp` creation).

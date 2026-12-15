@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Show the count and combined size of selected cache profiles, including
+  progress and partial estimates while folders are being measured.
 - Add opt-in cache folder detection and background size estimates for MBX,
   OpenCode, npm, Helium and VS Code on the Folders page.
 - Simple RAMDisk app logo in SVG, PNG and multi-size ICO formats, used in the

@@ -866,10 +866,28 @@ impl App {
                     self.scan_profiles();
                 }
             });
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x20, 0x2a, 0x36))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(crate::profiles::selection_summary(
+                            &self.profiles,
+                            &self.draft.redirect_folders,
+                        ))
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT),
+                    );
+                });
+            ui.add_space(6.0);
             ui.label(
-                RichText::new("Optional application caches. RAM contents are volatile and disappear when the RAM disk stops or Windows restarts.")
-                    .size(13.0)
-                    .color(MUTED),
+                RichText::new(
+                    "Select profiles, choose Save & apply, then Start. Applying stops the disk; volatile files are lost, and existing contents are not copied.",
+                )
+                .size(12.0)
+                .color(WARNING),
             );
             if self.profiles_rx.is_some() {
                 ui.add_space(6.0);

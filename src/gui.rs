@@ -456,14 +456,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(8), ACCENT);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "R",
-                FontId::proportional(19.0),
-                ON_ACCENT,
-            );
+            paint_logo(ui.painter(), rect);
             ui.vertical(|ui| {
                 ui.label(RichText::new("RAMDisk").size(16.0).strong().color(TEXT));
                 ui.label(
@@ -1321,11 +1314,18 @@ impl eframe::App for App {
 }
 
 pub fn run() -> Result<()> {
+    let logo = logo_image();
+    let icon = egui::IconData {
+        rgba: logo.into_raw(),
+        width: 256,
+        height: 256,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RAMDisk")
             .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([880.0, 600.0]),
+            .with_min_inner_size([880.0, 600.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1469,6 +1469,44 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(MUTED));
+}
+
+fn logo_image() -> image::RgbaImage {
+    image::load_from_memory(include_bytes!("../assets/logo.png"))
+        .expect("embedded RAMDisk logo is valid PNG")
+        .to_rgba8()
+}
+
+fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
+    let scale = rect.width() / 64.0;
+    let map = |x: f32, y: f32| rect.min + Vec2::new(x * scale, y * scale);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((15.0 * scale).round() as u8),
+        ACCENT,
+    );
+    let width = 8.0 * scale;
+    let stroke = Stroke::new(width, ON_ACCENT);
+    let mut points = vec![map(20.0, 18.0), map(34.0, 18.0)];
+    for step in 1..=20 {
+        let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * step as f32 / 20.0;
+        points.push(map(34.0 + 9.0 * angle.cos(), 27.0 + 9.0 * angle.sin()));
+    }
+    points.push(map(20.0, 36.0));
+    for line in [vec![map(20.0, 18.0), map(20.0, 46.0)], vec![map(32.0, 36.0), map(44.0, 47.0)]] {
+        for pair in line.windows(2) {
+            painter.line_segment([pair[0], pair[1]], stroke);
+        }
+        for point in line {
+            painter.circle_filled(point, width / 2.0, ON_ACCENT);
+        }
+    }
+    for pair in points.windows(2) {
+        painter.line_segment([pair[0], pair[1]], stroke);
+    }
+    for point in points {
+        painter.circle_filled(point, width / 2.0, ON_ACCENT);
+    }
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {

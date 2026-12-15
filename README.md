@@ -1,5 +1,7 @@
 # RAMDisk
 
+![RAMDisk logo](assets/logo.svg)
+
 Experimental Windows application written in Rust with a lightweight egui
 desktop interface and a CLI. It uses Windows Task Scheduler, Win32 APIs and the
 existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver.

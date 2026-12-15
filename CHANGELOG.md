@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Simple RAMDisk app logo in SVG, PNG and multi-size ICO formats, used in the
+  desktop sidebar, window icon, installer/uninstaller and Start menu shortcut.
 - Folder redirection: select arbitrary local folders in the new **Folders**
   page and redirect them onto the RAM disk with directory junctions while it is
   running. Existing contents move to a sibling backup and are restored on stop,

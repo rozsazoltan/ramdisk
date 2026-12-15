@@ -19,6 +19,10 @@ $executable = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release
 if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "Release executable not found: $executable"
 }
+$icon = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\assets\logo.ico'))
+if (-not (Test-Path -LiteralPath $icon -PathType Leaf)) {
+    throw "Application icon not found: $icon"
+}
 $reportedVersion = (& $executable --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne "ramdisk $Version") {
     throw "Executable version mismatch; expected 'ramdisk $Version', got '$reportedVersion'."
@@ -50,7 +54,7 @@ if (Test-Path -LiteralPath $output) {
 }
 
 $iss = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\installer\ramdisk.iss'))
-& $compiler "/DMyAppVersion=$Version" "/DExecutablePath=$executable" "/DOutputDirectory=$outputDirectory" $iss
+& $compiler "/DMyAppVersion=$Version" "/DExecutablePath=$executable" "/DMyIconPath=$icon" "/DOutputDirectory=$outputDirectory" $iss
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }

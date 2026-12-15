@@ -456,14 +456,7 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(8), ACCENT);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "R",
-                FontId::proportional(19.0),
-                ON_ACCENT,
-            );
+            paint_logo(ui.painter(), rect);
             ui.vertical(|ui| {
                 ui.label(RichText::new("RAMDisk").size(16.0).strong().color(TEXT));
                 ui.label(
@@ -1321,11 +1314,18 @@ impl eframe::App for App {
 }
 
 pub fn run() -> Result<()> {
+    let logo = logo_image();
+    let icon = egui::IconData {
+        rgba: logo.into_raw(),
+        width: 256,
+        height: 256,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RAMDisk")
             .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([880.0, 600.0]),
+            .with_min_inner_size([880.0, 600.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1469,6 +1469,39 @@ fn section_title(ui: &mut egui::Ui, title: &str) {
 
 fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(MUTED));
+}
+
+fn logo_image() -> image::RgbaImage {
+    image::load_from_memory(include_bytes!("../assets/logo.png"))
+        .expect("embedded RAMDisk logo is valid PNG")
+        .to_rgba8()
+}
+
+fn paint_logo(painter: &egui::Painter, rect: egui::Rect) {
+    let scale = rect.width() / 64.0;
+    let map = |x: f32, y: f32| rect.min + Vec2::new(x * scale, y * scale);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((15.0 * scale).round() as u8),
+        ACCENT,
+    );
+    let stem = egui::Rect::from_min_max(map(15.0, 13.0), map(23.5, 51.0));
+    painter.rect_filled(
+        stem,
+        CornerRadius::same((4.25 * scale).round() as u8),
+        ON_ACCENT,
+    );
+    let leg_start = map(34.0, 34.5);
+    let leg_end = map(45.5, 47.0);
+    painter.line_segment(
+        [leg_start, leg_end],
+        Stroke::new(8.0 * scale, ON_ACCENT),
+    );
+    painter.circle_filled(leg_start, 4.0 * scale, ON_ACCENT);
+    painter.circle_filled(leg_end, 4.0 * scale, ON_ACCENT);
+    let bowl = map(33.0, 24.0);
+    painter.circle_filled(bowl, 11.0 * scale, ON_ACCENT);
+    painter.circle_filled(bowl, 4.0 * scale, ACCENT);
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {

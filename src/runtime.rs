@@ -66,8 +66,9 @@ const RUNTIME_ENTRIES: [&str; 8] = [
     "mount-task.xml",
     "watch-task.xml",
 ];
-const APP_ENTRIES: [&str; 10] = [
+const APP_ENTRIES: [&str; 11] = [
     "ramdisk.exe",
+    "ramdisk.ico",
     "unins000.exe",
     "unins000.dat",
     "unins000.msg",
@@ -1059,6 +1060,7 @@ mod tests {
         assert!(is_allowed_runtime_entry("MANIFEST.JSON"));
         assert!(!is_allowed_runtime_entry("foreign.txt"));
         assert!(is_allowed_app_entry("unins000.exe"));
+        assert!(is_allowed_app_entry("ramdisk.ico"));
         assert!(is_allowed_app_entry("runtime"));
         assert!(!is_allowed_app_entry("notes.txt"));
     }

@@ -1848,6 +1848,7 @@ version = "2026.12.4"
 dependencies = [
  "eframe",
  "egui-winit",
+ "image",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",

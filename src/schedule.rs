@@ -29,7 +29,7 @@ pub fn task_xml(exe: &Path, sid: &str, mount: bool, autostart: bool) -> String {
     };
     let working_directory = exe.parent().unwrap_or_else(|| Path::new(""));
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>{trigger}</Triggers>
   <Principals><Principal id="Owner">{principal}</Principal></Principals>

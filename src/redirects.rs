@@ -1,10 +1,11 @@
 use crate::{runtime, windows as win};
 use ramdisk::config::{normalize_redirect_folder, same_redirect_folder, Config};
 use std::{
-    ffi::{c_void, OsStr},
+    collections::VecDeque,
+    ffi::{c_void, OsStr, OsString},
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
+    path::{Component, Path, PathBuf},
     ptr,
 };
 
@@ -52,6 +53,8 @@ pub struct Outcome {
     pub changed: usize,
     pub active: usize,
     pub errors: Vec<String>,
+    pub failed_folders: Vec<String>,
+    pub events: Vec<String>,
 }
 
 impl Outcome {
@@ -316,8 +319,13 @@ fn read_junction_target(path: &str) -> Result<Option<String>, String> {
         return Err("Truncated junction name data".into());
     }
     let value = String::from_utf16(&buffer[start..end]).map_err(|e| e.to_string())?;
-    let value = value.trim_end_matches('\0').trim_start_matches(r"\??\");
-    Ok(Some(value.trim_end_matches('\\').to_string()))
+    let value = normalize_reparse_text(&value);
+    let value = if value.len() > 3 {
+        value.trim_end_matches('\\').to_string()
+    } else {
+        value
+    };
+    Ok(Some(value))
 }
 
 trait U16Pair {
@@ -523,6 +531,19 @@ fn apply_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), 
                     source, actual
                 ));
             }
+            if backup_ready(backup)? {
+                match fs::symlink_metadata(target) {
+                    Ok(meta) if !is_reparse(&meta) && meta.is_dir() => {}
+                    Ok(_) => return Err(format!("RAM disk target is not a regular folder: {target}")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(format!(
+                            "Stale redirect junction {} points to missing RAM target {} while backup {} exists; restore required",
+                            source, target, backup
+                        ));
+                    }
+                    Err(error) => return Err(format!("Cannot inspect target {target}: {error}")),
+                }
+            }
             ensure_target(target)?;
             return Ok((false, true));
         }
@@ -581,6 +602,271 @@ fn apply_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), 
     Ok((true, true))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
+}
+
+fn relative_within(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let root_components: Vec<Component<'_>> = root.components().collect();
+    let candidate_components: Vec<Component<'_>> = candidate.components().collect();
+    if candidate_components.len() < root_components.len() {
+        return None;
+    }
+    for (root_part, candidate_part) in root_components
+        .iter()
+        .zip(candidate_components.iter())
+    {
+        if !root_part
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&candidate_part.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    let mut relative = PathBuf::new();
+    for component in &candidate_components[root_components.len()..] {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
+}
+
+fn normalize_reparse_text(text: &str) -> String {
+    let text = text.trim_matches('\0');
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\??\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    if let Some(rest) = text.strip_prefix(r"\??\") {
+        return rest.to_string();
+    }
+    text.to_string()
+}
+
+fn read_reparse_target(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("Non-Unicode reparse point path: {}", path.display()))?;
+    if let Some(target) = read_junction_target(text)? {
+        return Ok(target);
+    }
+    match fs::read_link(path) {
+        Ok(target) => {
+            let target = target.to_string_lossy();
+            let normalized = normalize_reparse_text(&target);
+            if normalized.is_empty() {
+                return Err(format!("Reparse point {} has an empty target", path.display()));
+            }
+            Ok(normalized)
+        }
+        Err(error) => Err(format!(
+            "Unsupported or unreadable reparse point {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn has_staging_component(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with(".staging-"),
+        _ => false,
+    })
+}
+
+fn push_queue_path(queue: &mut VecDeque<OsString>, path: &Path) {
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            queue.push_back(name.to_os_string());
+        }
+    }
+}
+
+fn resolve_restore_queue(
+    mut queue: VecDeque<OsString>,
+    source_root: &Path,
+    backup_root: &Path,
+    origin_link: &Path,
+    mut depth: usize,
+) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    while let Some(component) = queue.pop_front() {
+        let next = current.join(&component);
+        let mapped = backup_root.join(&next);
+        let meta = match fs::symlink_metadata(&mapped) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "Restored link {} would be dangling after restore: {}",
+                    origin_link.display(),
+                    source_root.join(&next).display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot verify target of restored link {}: {error}",
+                    origin_link.display()
+                ));
+            }
+        };
+        if is_reparse(&meta) {
+            depth += 1;
+            if depth > 32 {
+                return Err(format!(
+                    "Restored link {} is cyclic or too deeply nested",
+                    origin_link.display()
+                ));
+            }
+            let target = read_reparse_target(&mapped).map_err(|error| {
+                format!(
+                    "Cannot resolve link inside restored tree for {}: {error}",
+                    origin_link.display()
+                )
+            })?;
+            if target.is_empty() {
+                return Err(format!(
+                    "Restored link {} has an empty target",
+                    origin_link.display()
+                ));
+            }
+            let raw_target = Path::new(&target);
+            let logical_link = source_root.join(&next);
+            let target_logical = if raw_target.is_absolute() {
+                normalize_lexical(raw_target)
+            } else if raw_target
+                .components()
+                .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+            {
+                return Err(format!(
+                    "Restored link {} targets outside the restored folder: {target}",
+                    origin_link.display()
+                ));
+            } else {
+                let parent = logical_link.parent().unwrap_or(source_root);
+                normalize_lexical(&parent.join(raw_target))
+            };
+            let target_relative = relative_within(source_root, &target_logical).ok_or_else(|| {
+                format!(
+                    "Restored link {} targets outside the restored folder: {target}",
+                    origin_link.display()
+                )
+            })?;
+            if has_staging_component(&target_relative) {
+                return Err(format!(
+                    "Restored link {} targets a temporary staging path: {target}",
+                    origin_link.display()
+                ));
+            }
+            let mut next_queue = VecDeque::new();
+            push_queue_path(&mut next_queue, &target_relative);
+            next_queue.append(&mut queue);
+            queue = next_queue;
+            current.clear();
+            continue;
+        }
+        if !queue.is_empty() && !meta.is_dir() {
+            return Err(format!(
+                "Restored link {} targets a path that is not a folder: {}",
+                origin_link.display(),
+                source_root.join(&next).display()
+            ));
+        }
+        current = next;
+    }
+    Ok(())
+}
+
+fn validate_restore_link(
+    link_path: &Path,
+    link_relative: &Path,
+    source_root: &Path,
+    backup_root: &Path,
+) -> Result<(), String> {
+    let target = read_reparse_target(link_path)?;
+    if target.is_empty() {
+        return Err(format!(
+            "Restored link {} has an empty target",
+            link_path.display()
+        ));
+    }
+    let raw_target = Path::new(&target);
+    let logical_link = source_root.join(link_relative);
+    let target_logical = if raw_target.is_absolute() {
+        normalize_lexical(raw_target)
+    } else if raw_target
+        .components()
+        .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(format!(
+            "Restored link {} targets outside the restored folder: {target}",
+            link_path.display()
+        ));
+    } else {
+        let parent = logical_link.parent().unwrap_or(source_root);
+        normalize_lexical(&parent.join(raw_target))
+    };
+    let relative_target = relative_within(source_root, &target_logical).ok_or_else(|| {
+        format!(
+            "Restored link {} targets outside the restored folder: {target}",
+            link_path.display()
+        )
+    })?;
+    if has_staging_component(&relative_target) {
+        return Err(format!(
+            "Restored link {} targets a temporary staging path: {target}",
+            link_path.display()
+        ));
+    }
+    let mut queue = VecDeque::new();
+    push_queue_path(&mut queue, &relative_target);
+    resolve_restore_queue(queue, source_root, backup_root, link_path, 0)
+}
+
+fn validate_restore_tree(source: &str, backup: &str) -> Result<(), String> {
+    let source_root = normalize_lexical(Path::new(source));
+    let backup_root = normalize_lexical(Path::new(backup));
+    let mut stack = vec![backup_root.clone()];
+    while let Some(directory) = stack.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            format!("Cannot read backup folder {}: {error}", directory.display())
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!("Cannot read backup folder {}: {error}", directory.display())
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|error| format!("Cannot inspect backup entry {}: {error}", path.display()))?;
+            let relative = path
+                .strip_prefix(&backup_root)
+                .map_err(|error| format!("Invalid backup path {}: {error}", path.display()))?;
+            if is_reparse(&meta) {
+                validate_restore_link(&path, relative, &source_root, &backup_root)?;
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool), String> {
     let state = inspect_source(source)?;
     let backup_exists = backup_ready(backup)?;
@@ -594,6 +880,9 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
             }
             remove_junction(source)?;
             if backup_exists {
+                validate_restore_tree(source, backup).map_err(|error| {
+                    format!("{error}; backup preserved at {backup}")
+                })?;
                 fs::rename(backup, source).map_err(|error| {
                     format!(
                         "Junction removed, but restoring backup {} failed: {error}",
@@ -612,6 +901,9 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
         }
         SourceState::Missing => {
             if backup_exists {
+                validate_restore_tree(source, backup).map_err(|error| {
+                    format!("{error}; backup preserved at {backup}")
+                })?;
                 fs::rename(backup, source)
                     .map_err(|error| format!("Cannot restore backup {}: {error}", backup))?;
                 Ok((true, false))
@@ -643,6 +935,7 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
 pub fn apply_all(config: &Config) -> Outcome {
     let mut outcome = Outcome::default();
     for folder in &config.redirect_folders {
+        outcome.events.push(format!("Apply start: {folder}"));
         let result = (|| -> Result<(bool, bool), String> {
             let source = validate_source(folder, config)?;
             let target = target_path(config, &source)?;
@@ -657,8 +950,15 @@ pub fn apply_all(config: &Config) -> Outcome {
                 if active {
                     outcome.active += 1;
                 }
+                outcome.events.push(format!(
+                    "Apply complete: {folder} (changed={changed}, active={active})"
+                ));
             }
-            Err(error) => outcome.errors.push(format!("{folder}: {error}")),
+            Err(error) => {
+                outcome.events.push(format!("Apply failed: {folder}: {error}"));
+                outcome.errors.push(format!("{folder}: {error}"));
+                outcome.failed_folders.push(folder.clone());
+            }
         }
     }
     outcome
@@ -679,6 +979,7 @@ pub fn restore_all(config: &Config) -> Outcome {
             continue;
         }
         restored.push(folder.clone());
+        outcome.events.push(format!("Restore start: {folder}"));
         let result = (|| -> Result<(bool, bool), String> {
             let source = normalize_redirect_folder(folder)?;
             let target = target_path(config, &source)?;
@@ -693,8 +994,17 @@ pub fn restore_all(config: &Config) -> Outcome {
                 if active {
                     outcome.active += 1;
                 }
+                outcome.events.push(format!(
+                    "Restore complete: {folder} (changed={changed}, active={active})"
+                ));
             }
-            Err(error) => outcome.errors.push(format!("{folder}: {error}")),
+            Err(error) => {
+                outcome
+                    .events
+                    .push(format!("Restore failed: {folder}: {error}"));
+                outcome.errors.push(format!("{folder}: {error}"));
+                outcome.failed_folders.push(folder.clone());
+            }
         }
     }
     outcome
@@ -749,6 +1059,8 @@ fn reconcile_with(
     outcome.changed += applied.changed;
     outcome.active = applied.active;
     outcome.errors.extend(applied.errors);
+    outcome.failed_folders.extend(applied.failed_folders);
+    outcome.events.extend(applied.events);
     outcome
 }
 
@@ -840,6 +1152,255 @@ mod tests {
         let (changed, _) = restore_path(&source, &target, &backup).unwrap();
         assert!(changed);
         assert!(source_dir.is_dir() && !is_reparse(&fs::symlink_metadata(&source_dir).unwrap()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_rejects_staging_and_dangling_links_and_preserves_backup() {
+        let root = scratch("restore-links");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        let source = source_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        let target = root.join("target").to_string_lossy().into_owned();
+        fs::create_dir(&backup_dir).unwrap();
+        create_junction(
+            &backup_dir.join("staging-link").to_string_lossy(),
+            &source_dir.join(".staging-old").to_string_lossy(),
+        )
+        .unwrap();
+        let error = restore_path(&source, &target, &backup).unwrap_err();
+        assert!(error.contains("staging"), "{error}");
+        assert!(backup_dir.is_dir());
+        assert!(!source_dir.exists());
+
+        remove_junction(&backup_dir.join("staging-link").to_string_lossy()).unwrap();
+        assert_eq!(restore_path(&source, &target, &backup).unwrap(), (true, false));
+        assert_eq!(restore_path(&source, &target, &backup).unwrap(), (false, false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_rejects_dangling_and_outside_links_preserving_backup() {
+        let root = scratch("restore-dangling");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        let source = source_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        let target = root.join("target").to_string_lossy().into_owned();
+        fs::create_dir(&backup_dir).unwrap();
+        create_junction(
+            &backup_dir.join("missing-link").to_string_lossy(),
+            &source_dir.join("missing").to_string_lossy(),
+        )
+        .unwrap();
+        let error = restore_path(&source, &target, &backup).unwrap_err();
+        assert!(error.contains("dangling"), "{error}");
+        assert!(backup_dir.is_dir() && !source_dir.exists());
+
+        remove_junction(&backup_dir.join("missing-link").to_string_lossy()).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        create_junction(
+            &backup_dir.join("outside-link").to_string_lossy(),
+            &outside.to_string_lossy(),
+        )
+        .unwrap();
+        let error = restore_path(&source, &target, &backup).unwrap_err();
+        assert!(error.contains("outside"), "{error}");
+        assert!(backup_dir.is_dir() && !source_dir.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_allows_internal_link_and_reports_failed_folders_and_events() {
+        let root = scratch("restore-internal");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        fs::create_dir_all(backup_dir.join("real")).unwrap();
+        fs::write(backup_dir.join("real").join("data.txt"), b"ok").unwrap();
+        create_junction(
+            &backup_dir.join("link").to_string_lossy(),
+            &source_dir.join("real").to_string_lossy(),
+        )
+        .unwrap();
+        let config = Config {
+            redirect_folders: vec![source_dir.to_string_lossy().into_owned()],
+            ..Config::default()
+        };
+        let outcome = restore_all(&config);
+        assert!(outcome.is_ok(), "{:?}", outcome.errors);
+        assert!(outcome.events.iter().any(|event| event.starts_with("Restore start:")));
+        assert!(outcome.events.iter().any(|event| event.starts_with("Restore complete:")));
+        assert!(source_dir.join("real").join("data.txt").is_file());
+        assert!(read_junction_target(&source_dir.join("link").to_string_lossy())
+            .unwrap()
+            .is_some());
+        let _ = fs::remove_dir_all(&root);
+
+        let root = scratch("restore-failure-events");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        fs::create_dir(&backup_dir).unwrap();
+        create_junction(
+            &backup_dir.join("outside-link").to_string_lossy(),
+            &root.to_string_lossy(),
+        )
+        .unwrap();
+        let config = Config {
+            redirect_folders: vec![source_dir.to_string_lossy().into_owned()],
+            ..Config::default()
+        };
+        let outcome = restore_all(&config);
+        assert!(!outcome.is_ok());
+        assert_eq!(outcome.failed_folders.len(), 1);
+        assert!(outcome.events.iter().any(|event| event.starts_with("Restore failed:")));
+        assert!(backup_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_restore_of_stale_junction_removes_junction_and_preserves_backup() {
+        let root = scratch("restore-junction-failure");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        let target_dir = root.join("target");
+        fs::create_dir(&backup_dir).unwrap();
+        create_junction(
+            &backup_dir.join("outside-link").to_string_lossy(),
+            &root.to_string_lossy(),
+        )
+        .unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        let target = target_dir.to_string_lossy().into_owned();
+        create_junction(&source, &target).unwrap();
+        let error = restore_path(&source, &target, &backup).unwrap_err();
+        assert!(error.contains("outside"), "{error}");
+        assert!(fs::symlink_metadata(&source_dir).is_err());
+        assert!(backup_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_validates_chained_internal_links_and_rejects_cycles() {
+        let root = scratch("restore-link-chain");
+        let source_dir = root.join("source");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        fs::create_dir_all(backup_dir.join("real")).unwrap();
+        fs::write(backup_dir.join("real").join("data.txt"), b"ok").unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        create_junction(
+            &backup_dir.join("first").to_string_lossy(),
+            &source_dir.join("real").to_string_lossy(),
+        )
+        .unwrap();
+        create_junction(
+            &backup_dir.join("second").to_string_lossy(),
+            &source_dir.join("first").to_string_lossy(),
+        )
+        .unwrap();
+        let config = Config {
+            redirect_folders: vec![source.clone()],
+            ..Config::default()
+        };
+        let outcome = restore_all(&config);
+        assert!(outcome.is_ok(), "{:?}", outcome.errors);
+        assert!(source_dir.join("real").join("data.txt").is_file());
+        assert_eq!(
+            read_junction_target(&source_dir.join("second").to_string_lossy()).unwrap(),
+            Some(source_dir.join("first").to_string_lossy().into_owned())
+        );
+
+        let cyclic_root = scratch("restore-link-cycle");
+        let cyclic_source_dir = cyclic_root.join("source");
+        let cyclic_backup_dir = PathBuf::from(
+            backup_path(&cyclic_source_dir.to_string_lossy()).unwrap(),
+        );
+        fs::create_dir(&cyclic_backup_dir).unwrap();
+        create_junction(
+            &cyclic_backup_dir.join("one").to_string_lossy(),
+            &cyclic_source_dir.join("two").to_string_lossy(),
+        )
+        .unwrap();
+        create_junction(
+            &cyclic_backup_dir.join("two").to_string_lossy(),
+            &cyclic_source_dir.join("one").to_string_lossy(),
+        )
+        .unwrap();
+        let cyclic_config = Config {
+            redirect_folders: vec![cyclic_source_dir.to_string_lossy().into_owned()],
+            ..Config::default()
+        };
+        let outcome = restore_all(&cyclic_config);
+        assert!(!outcome.is_ok());
+        assert!(outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("cyclic")));
+        assert!(!cyclic_source_dir.exists());
+        assert!(cyclic_backup_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&cyclic_root);
+    }
+
+    #[test]
+    fn repeated_restart_restores_backup_idempotently() {
+        let root = scratch("repeated-restart");
+        let source_dir = root.join("source");
+        let target_dir = root.join("target");
+        let backup_dir = root.join("source.ramdisk-backup");
+        fs::create_dir(&source_dir).unwrap();
+        fs::write(source_dir.join("original.txt"), b"original").unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        let target = target_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        for _ in 0..3 {
+            assert_eq!(apply_path(&source, &target, &backup).unwrap(), (true, true));
+            assert!(backup_dir.join("original.txt").is_file());
+            assert_eq!(restore_path(&source, &target, &backup).unwrap(), (true, false));
+            assert_eq!(fs::read(source_dir.join("original.txt")).unwrap(), b"original");
+            assert!(!backup_dir.exists());
+            assert_eq!(restore_path(&source, &target, &backup).unwrap(), (false, false));
+            if target_dir.exists() {
+                fs::remove_dir_all(&target_dir).unwrap();
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_all_records_failed_folders_and_events() {
+        let config = Config {
+            redirect_folders: vec![r"R:\Forbidden".into()],
+            ..Config::default()
+        };
+        let outcome = apply_all(&config);
+        assert!(!outcome.is_ok());
+        assert_eq!(outcome.failed_folders, vec![r"R:\Forbidden".to_string()]);
+        assert!(outcome
+            .events
+            .iter()
+            .any(|event| event.starts_with("Apply failed: R:\\Forbidden")));
+    }
+
+    #[test]
+    fn apply_refuses_stale_junction_to_missing_target_with_backup() {
+        let root = scratch("stale-junction");
+        let source_dir = root.join("source");
+        let target_dir = root.join("target-missing");
+        let backup_dir = root.join("source.ramdisk-backup");
+        fs::create_dir(&backup_dir).unwrap();
+        fs::write(backup_dir.join("original.txt"), b"original").unwrap();
+        let source = source_dir.to_string_lossy().into_owned();
+        let target = target_dir.to_string_lossy().into_owned();
+        let backup = backup_dir.to_string_lossy().into_owned();
+        create_junction(&source, &target).unwrap();
+        let error = apply_path(&source, &target, &backup).unwrap_err();
+        assert!(error.contains("Stale redirect junction"), "{error}");
+        assert!(backup_dir.join("original.txt").is_file());
+        assert!(!target_dir.exists());
+        remove_junction(&source).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

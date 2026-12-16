@@ -1009,6 +1009,30 @@ impl App {
                 self.confirm = Some(Confirm::Update);
             }
         }
+        if !self.saved.pending_redirect_restore.is_empty() {
+            let pending = self.saved.pending_redirect_restore.clone();
+            let errors = crate::redirect_state::current_user_path()
+                .and_then(|path| crate::redirect_state::load_path(&path))
+                .map(|state| state.last_errors)
+                .unwrap_or_default();
+            ui.add_space(14.0);
+            card(ui, |ui| {
+                section_title(ui, "Pending folder restore");
+                ui.label(
+                    RichText::new(
+                        "Backup folders are preserved and TEMP/TMP remain on the SSD until these restores complete. Close programs using the folders; the watchdog retries automatically.",
+                    )
+                    .size(12.5)
+                    .color(WARNING),
+                );
+                for folder in pending {
+                    ui.label(RichText::new(folder).size(12.0).monospace().color(TEXT));
+                }
+                for error in errors {
+                    ui.label(RichText::new(error).size(11.5).color(ERROR));
+                }
+            });
+        }
         ui.add_space(14.0);
         card(ui, |ui| {
             section_title(ui, "Session writes");

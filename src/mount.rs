@@ -9,10 +9,49 @@ fn manager_mount_point(drive: &str) -> String {
 pub fn run(sid: &str) -> Result<()> {
     win::require_admin()?;
     if !win::valid_sid(sid) || sid == "S-1-5-18" { return Err("Invalid interactive user SID".into()); }
-    if crate::update::before_service_start() { return Ok(()); }
     let config = crate::settings::load()?;
     let root = config.root();
     if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted; refusing to replace it").into()); }
+    let restore = crate::redirects::restore_all(&config);
+    for event in &restore.events {
+        crate::watchdog::log_for_sid(sid, event);
+    }
+    if !restore.is_ok() {
+        let mut updated = config.clone();
+        crate::redirect_state::set_pending_from_failures(
+            &mut updated.pending_redirect_restore,
+            &restore.failed_folders,
+        );
+        if let Err(error) = updated.validate() {
+            crate::watchdog::log_for_sid(
+                sid,
+                &format!("Cannot validate pending restore state: {error}"),
+            );
+        } else if let Err(error) = crate::settings::save(&updated) {
+            crate::watchdog::log_for_sid(
+                sid,
+                &format!("Cannot persist pending restore state: {error}"),
+            );
+        }
+        let error = format!(
+            "Cannot mount {} before folder restore completes; backup preserved: {}",
+            root,
+            restore.errors.join("; ")
+        );
+        crate::watchdog::log_for_sid(sid, &error);
+        return Err(error.into());
+    }
+    if !config.pending_redirect_restore.is_empty() {
+        let mut updated = config.clone();
+        updated.pending_redirect_restore.clear();
+        crate::settings::save(&updated)?;
+        crate::watchdog::log_for_sid(
+            sid,
+            "Folder restore completed; pending_redirect_restore cleared",
+        );
+    }
+    crate::redirect_state::clear_for_sid(sid);
+    if crate::update::before_service_start() { return Ok(()); }
     let exe = env::current_exe()?.with_file_name("memefs-x64.exe");
     let sddl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;{sid})");
     let size = config.ram_bytes().to_string();
@@ -44,6 +83,7 @@ pub fn run(sid: &str) -> Result<()> {
     let stats = crate::statistics::start(root);
     loop {
         if let Some(status) = child.try_wait()? { return Err(format!("memefs exited: {status}").into()); }
+        crate::redirect_state::sync_config_pending(sid);
         fs::write(&ready, crate::statistics::heartbeat(&stats))?;
         thread::sleep(Duration::from_secs(2));
     }

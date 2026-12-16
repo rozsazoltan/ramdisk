@@ -23,6 +23,8 @@ mod runtime;
 #[cfg(windows)]
 mod redirects;
 #[cfg(windows)]
+mod redirect_state;
+#[cfg(windows)]
 mod profiles;
 #[cfg(windows)]
 mod gui;

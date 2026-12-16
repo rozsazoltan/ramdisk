@@ -1,13 +1,28 @@
 use ramdisk::config::{same_redirect_folder, Config};
 use crate::windows::{self as win, Result};
-use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::{fs::MetadataExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 fn local_dir() -> Result<PathBuf> { Ok(PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)) }
 fn ssd_temp() -> Result<PathBuf> { let path = local_dir()?.join("Temp"); fs::create_dir_all(&path)?; Ok(path) }
-fn log(message: &str) {
+fn append_log_in(dir: &Path, message: &str) {
     let _ = (|| -> Result<()> {
-        let dir = local_dir()?.join("RAMDisk"); fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir)?;
+        let dir_meta = fs::symlink_metadata(dir)?;
+        if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir() {
+            return Err("Watchdog log directory is not a regular folder".into());
+        }
         let file = dir.join("watchdog.log");
+        match fs::symlink_metadata(&file) {
+            Ok(meta)
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() =>
+            {
+                return Err("Watchdog log file is not a regular file".into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         if fs::metadata(&file).map(|m| m.len() > 1024*1024).unwrap_or(false) {
             let old = dir.join("watchdog.old.log"); let _ = fs::remove_file(&old); fs::rename(&file, old)?;
         }
@@ -15,6 +30,21 @@ fn log(message: &str) {
         writeln!(OpenOptions::new().create(true).append(true).open(file)?, "{ts} {message}")?;
         Ok(())
     })();
+}
+pub(crate) fn log(message: &str) {
+    if let Ok(dir) = local_dir() {
+        append_log_in(&dir.join("RAMDisk"), message);
+    }
+}
+pub(crate) fn log_for_sid(sid: &str, message: &str) {
+    if let Ok(profile) = win::profile_dir_for_sid(sid) {
+        append_log_in(
+            &profile.join("AppData").join("Local").join("RAMDisk"),
+            message,
+        );
+        return;
+    }
+    log(message);
 }
 fn set_ram_temp(ram_temp: &str) -> Result<()> {
     let result = crate::user_temp::set_ram(ram_temp);
@@ -35,8 +65,31 @@ pub fn restore() -> Result<()> {
     let config = crate::settings::load()?;
     restore_with(&config.temp_dir())?;
     let restored = crate::redirects::restore_all(&config);
+    for event in &restored.events {
+        log(event);
+    }
     if !restored.is_ok() {
+        let mut pending = Vec::new();
+        crate::redirect_state::set_pending_from_failures(&mut pending, &restored.failed_folders);
+        save_redirect_state(&pending, &restored.errors);
+        if win::is_admin() {
+            let mut updated = config.clone();
+            updated.pending_redirect_restore = pending;
+            if updated.validate().is_ok() {
+                if let Err(error) = crate::settings::save(&updated) {
+                    log(&format!("Cannot save pending restore state: {error}"));
+                }
+            }
+        }
         return Err(restored.describe_restore().into());
+    }
+    save_redirect_state(&[], &[]);
+    if !config.pending_redirect_restore.is_empty() && win::is_admin() {
+        let mut updated = config.clone();
+        updated.pending_redirect_restore.clear();
+        if let Err(error) = crate::settings::save(&updated) {
+            log(&format!("Cannot clear pending restore state: {error}"));
+        }
     }
     Ok(())
 }
@@ -285,10 +338,19 @@ pub fn run() -> Result<()> {
         Err(error) => log(&format!("Startup restore failed: {error}")),
     }
     let redirect_startup = crate::redirects::restore_all(&config);
-    if !redirect_startup.is_ok() {
-        log(&format!("Startup folder restore failed: {}", redirect_startup.errors.join("; ")));
+    for event in &redirect_startup.events {
+        log(event);
     }
-    let mut pending_redirect_restore = !redirect_startup.is_ok();
+    let mut pending_folders = Vec::new();
+    crate::redirect_state::set_pending_from_failures(&mut pending_folders, &redirect_startup.failed_folders);
+    if !redirect_startup.is_ok() {
+        log(&format!(
+            "Startup folder restore failed: {}; backup preserved; TEMP/TMP stay on SSD until restore completes.",
+            redirect_startup.errors.join("; ")
+        ));
+    }
+    save_redirect_state(&pending_folders, &redirect_startup.errors);
+    let mut pending_redirect_restore = !pending_folders.is_empty();
     let result = match restored {
         Ok(_) => {
             let ssd = ssd_temp()?;
@@ -302,7 +364,7 @@ pub fn run() -> Result<()> {
             }) {
                 log(&format!("Tray thread unavailable: {error}"));
             }
-            monitor(&config, &mut pending_redirect_restore)
+            monitor(&config, &mut pending_redirect_restore, &mut pending_folders)
         }
         Err(error) => Err(error),
     };
@@ -315,7 +377,15 @@ pub fn run() -> Result<()> {
         let fallback_config = crate::settings::load().unwrap_or_else(|_| config.clone());
         let restore_config = redirect_restore_config(&config, &fallback_config);
         let redirect_fallback = crate::redirects::restore_all(&restore_config);
-        if !redirect_fallback.is_ok() {
+        for event in &redirect_fallback.events {
+            log(event);
+        }
+        if redirect_fallback.is_ok() {
+            pending_folders.clear();
+            save_redirect_state(&pending_folders, &[]);
+        } else {
+            crate::redirect_state::set_pending_from_failures(&mut pending_folders, &redirect_fallback.failed_folders);
+            save_redirect_state(&pending_folders, &redirect_fallback.errors);
             log(&format!("Fallback folder restore failed: {}", redirect_fallback.errors.join("; ")));
         }
         // Synchronous grace period allows the notification thread to open its window.
@@ -325,15 +395,40 @@ pub fn run() -> Result<()> {
             Err(_) => "Fallback restore failed; TEMP/TMP may still point to the RAM disk. Check settings manually.",
         };
         let redirect_note = if redirect_fallback.is_ok() {
-            ""
+            String::new()
         } else {
-            "\n\nSome redirected folders could not be restored; close programs using them and check watchdog.log."
+            format!(
+                "\n\nFolder restore failed; backups were preserved. Close programs using the folders and check watchdog.log.\n{}",
+                redirect_fallback.errors.join("; ")
+            )
         };
         win::popup(fallback_config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
         thread::sleep(Duration::from_secs(10));
     }
     result
 }
+fn save_redirect_state(pending_folders: &[String], errors: &[String]) {
+    if let Err(error) = crate::redirect_state::save_current(pending_folders, errors) {
+        log(&format!("Cannot save redirect restore state: {error}"));
+    }
+}
+
+fn record_redirect_failures(pending_folders: &mut Vec<String>, outcome: &crate::redirects::Outcome) {
+    if outcome.failed_folders.is_empty() {
+        return;
+    }
+    crate::redirect_state::set_pending_from_failures(pending_folders, &outcome.failed_folders);
+    save_redirect_state(pending_folders, &outcome.errors);
+}
+
+fn log_redirect_events(outcome: &crate::redirects::Outcome) {
+    for event in &outcome.events {
+        if event.starts_with("Restore ") || event.starts_with("Apply failed:") {
+            log(event);
+        }
+    }
+}
+
 fn report_redirect_error(message: &str, last_log: &mut Option<Instant>, notified: &mut bool) {
     let now = Instant::now();
     if last_log
@@ -610,7 +705,7 @@ fn notify_capacity(
     );
 }
 
-fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
+fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Vec<String>) -> Result<()> {
     let mut retry = StartupRetry::default();
     let started = Instant::now();
     let ram_temp = config.temp_dir();
@@ -661,8 +756,11 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
             if *pending_restore {
                 let restore_config = redirect_restore_config(&tracked, &desired);
                 let out = crate::redirects::restore_all(&restore_config);
+                log_redirect_events(&out);
                 if out.is_ok() {
                     *pending_restore = false;
+                    pending_folders.clear();
+                    save_redirect_state(pending_folders, &[]);
                     tracked = clear_redirect_tracking(&desired);
                     redirects_applied = false;
                     redirect_notified = false;
@@ -670,14 +768,18 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                         log(&format!("Folder redirects restored: {} changed", out.changed));
                     }
                 } else {
+                    record_redirect_failures(pending_folders, &out);
                     report_redirect_error(
-                        &format!("Folder restore failed: {}", out.errors.join("; ")),
+                        &format!(
+                            "Folder restore failed: {}; TEMP/TMP remain on SSD until restore completes and backup is preserved.",
+                            out.errors.join("; ")
+                        ),
                         &mut last_redirect_log,
                         &mut redirect_notified,
                     );
                 }
             }
-            if !ram && good >= 2 {
+            if !ram && good >= 2 && !*pending_restore {
                 set_ram_temp(&ram_temp)?;
                 ram = true; notified = false;
                 let ready_capacity = sample
@@ -689,10 +791,13 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 let mut attempted = tracked.clone();
                 include_redirects(&mut attempted, &desired);
                 let out = crate::redirects::reconcile(&attempted, &desired);
+                log_redirect_events(&out);
                 if out.is_ok() {
                     tracked = desired.clone();
                     redirects_applied = true;
                     redirect_notified = false;
+                    pending_folders.clear();
+                    save_redirect_state(pending_folders, &[]);
                     if out.changed > 0 {
                         log(&format!(
                             "Folder redirects applied: {} active, {} changed",
@@ -702,6 +807,7 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 } else {
                     tracked = attempted;
                     redirects_applied = false;
+                    record_redirect_failures(pending_folders, &out);
                     report_redirect_error(
                         &format!("Folder redirect failed: {}", out.errors.join("; ")),
                         &mut last_redirect_log,
@@ -748,9 +854,12 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
             {
                 let restore_config = redirect_restore_config(&tracked, &desired);
                 let out = crate::redirects::restore_all(&restore_config);
+                log_redirect_events(&out);
                 if out.is_ok() {
                     redirects_applied = false;
                     *pending_restore = false;
+                    pending_folders.clear();
+                    save_redirect_state(pending_folders, &[]);
                     tracked = clear_redirect_tracking(&desired);
                     if out.changed > 0 {
                         log(&format!("Fallback: restored {} redirected folders", out.changed));
@@ -758,8 +867,12 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 } else {
                     redirects_applied = false;
                     *pending_restore = true;
+                    record_redirect_failures(pending_folders, &out);
                     tracked = restore_config;
-                    let message = format!("Fallback folder restore failed: {}", out.errors.join("; "));
+                    let message = format!(
+                        "Fallback folder restore failed: {}; backup preserved.",
+                        out.errors.join("; ")
+                    );
                     report_redirect_error(&message, &mut last_redirect_log, &mut redirect_notified);
                     fallback_redirect_error = Some(message);
                 }

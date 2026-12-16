@@ -189,6 +189,19 @@ without restarting the RAM disk. If the disk is stopped, start it first.
 The watchdog retries busy folders and restores removed redirects before
 applying new ones. Saving the selection does not mean every folder is ready.
 
+Before mounting the RAM disk, the SYSTEM boot task restores every configured
+redirect junction and its sibling backup on disk. If any restore fails (for
+example because a link target is invalid or a folder is locked), mounting is
+aborted before the RAM drive is created, the backup stays intact, the folder is
+listed in `pending_redirect_restore`, and the failure is logged. This prevents
+an empty or dangling RAM disk target from being exposed to applications that
+start during Windows boot. Restore logs identify start, completion, and failure
+for each folder. Links inside a restored backup must resolve inside the restored
+folder; links to missing, outside, cyclic, or `.staging-*` targets fail the
+restore without deleting the backup. The user watchdog mirrors pending restore
+state through `%LOCALAPPDATA%\RAMDisk\redirect-state.json`; the SYSTEM mount
+process validates and syncs it into the protected config.
+
 The watchdog replaces each selected folder with a directory
 junction into `R:\Folders`. The original folder is first renamed to a sibling
 backup named `<folder>.ramdisk-backup-<hash>`, so its contents stay on disk. If
@@ -319,6 +332,7 @@ problem may remain even with correct permissions.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
 - Single interactive user. The monitor uses a native message box rather than a notification-center toast.
 - Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.
+- Folder restore failures keep the disk backup and leave TEMP/TMP on the SSD until the watchdog retries successfully. Pending restores are shown in the GUI and mirrored into `pending_redirect_restore`; fallback notifications include the concrete per-folder restore errors. Restored trees containing links that escape the restored folder or point to missing, cyclic, or `.staging-*` targets are rejected with the backup preserved.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.
 

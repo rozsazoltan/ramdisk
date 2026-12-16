@@ -82,12 +82,32 @@ extern "system" {
     fn GetStdHandle(kind: u32) -> Handle;
     fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    fn ExpandEnvironmentStringsW(source: *const u16, target: *mut u16, size: u32) -> u32;
     fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> Handle;
     fn SetInformationJobObject(job: Handle, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+}
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        key: *mut std::ffi::c_void,
+        subkey: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: *mut std::ffi::c_void,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(key: *mut std::ffi::c_void) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
@@ -377,6 +397,72 @@ pub fn memory_status() -> Result<MemoryStatus> {
         total_physical: status.total_physical,
         available_physical: status.available_physical,
     })
+}
+
+pub fn profile_dir_for_sid(sid: &str) -> Result<PathBuf> {
+    if !valid_sid(sid) {
+        return Err("Invalid user SID for profile lookup".into());
+    }
+    let subkey = wide(&format!(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"
+    ));
+    let mut key = ptr::null_mut();
+    let hklm = 0x80000002_u32 as i32 as isize as *mut std::ffi::c_void;
+    let status = unsafe { RegOpenKeyExW(hklm, subkey.as_ptr(), 0, 0x0001 | 0x0100, &mut key) };
+    if status != 0 {
+        return Err(format!("User profile registry key unavailable ({status})").into());
+    }
+    let name = wide("ProfileImagePath");
+    let mut kind = 0u32;
+    let mut len = 0u32;
+    let status = unsafe {
+        RegQueryValueExW(key, name.as_ptr(), ptr::null_mut(), &mut kind, ptr::null_mut(), &mut len)
+    };
+    if status != 0 || len == 0 || len > 32768 || len % 2 != 0 || (kind != 1 && kind != 2) {
+        unsafe {
+            RegCloseKey(key);
+        }
+        return Err("User profile path is unavailable or invalid".into());
+    }
+    let mut bytes = vec![0u8; len as usize];
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            ptr::null_mut(),
+            &mut kind,
+            bytes.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    unsafe {
+        RegCloseKey(key);
+    }
+    if status != 0 {
+        return Err(format!("Could not read user profile path ({status})").into());
+    }
+    let units: Vec<u16> = bytes[..len as usize]
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    if units.is_empty() {
+        return Err("User profile path is empty".into());
+    }
+    let raw = String::from_utf16(&units)?;
+    let expanded = if kind == 2 {
+        let source = wide(&raw);
+        let mut buffer = vec![0u16; 32768];
+        let length = unsafe { ExpandEnvironmentStringsW(source.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 || length as usize > buffer.len() {
+            return Err("Could not expand user profile path".into());
+        }
+        let length = length as usize - 1;
+        String::from_utf16(&buffer[..length])?
+    } else {
+        raw
+    };
+    Ok(PathBuf::from(expanded))
 }
 
 pub fn require_user() -> Result<()> {

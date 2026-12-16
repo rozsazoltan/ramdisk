@@ -6,6 +6,11 @@ fn manager_mount_point(drive: &str) -> String {
     format!(r"\\.\{drive}")
 }
 
+fn root_sddl(sid: &str) -> String {
+    // The selected user needs full control of the whole RAM disk, inherited by every child.
+    format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})")
+}
+
 pub fn run(sid: &str) -> Result<()> {
     win::require_admin()?;
     if !win::valid_sid(sid) || sid == "S-1-5-18" { return Err("Invalid interactive user SID".into()); }
@@ -53,7 +58,7 @@ pub fn run(sid: &str) -> Result<()> {
     crate::redirect_state::clear_for_sid(sid);
     if crate::update::before_service_start() { return Ok(()); }
     let exe = env::current_exe()?.with_file_name("memefs-x64.exe");
-    let sddl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;{sid})");
+    let sddl = root_sddl(sid);
     let size = config.ram_bytes().to_string();
     let mount_point = manager_mount_point(&config.mount_point());
     let temp = config.temp_dir();
@@ -98,5 +103,15 @@ mod tests {
         let config = ramdisk::config::Config { drive_letter: 'Q', ..Default::default() };
         assert_eq!(manager_mount_point(&config.mount_point()), r"\\.\Q:");
         assert_eq!(config.temp_dir(), r"Q:\Temp");
+    }
+
+    #[test]
+    fn root_security_descriptor_grants_inherited_full_access_to_selected_user() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let sddl = root_sddl(sid);
+        assert!(sddl.contains("(A;OICI;FA;;;SY)"));
+        assert!(sddl.contains("(A;OICI;FA;;;BA)"));
+        assert!(sddl.contains(&format!("(A;OICI;FA;;;{sid})")));
+        assert!(!sddl.contains("FRFX"));
     }
 }

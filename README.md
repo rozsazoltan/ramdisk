@@ -187,7 +187,10 @@ Close applications using the selected folders, then choose **Save & apply**.
 When only the folder selection changes, the running watchdog applies it
 without restarting the RAM disk. If the disk is stopped, start it first.
 The watchdog retries busy folders and restores removed redirects before
-applying new ones. Saving the selection does not mean every folder is ready.
+applying new ones. Removing a redirect also deletes its RAM disk target after
+files are unlocked, and reconciliation removes unreferenced target folders
+under `R:\Folders`, reclaiming space that is no longer occupied. Saving the
+selection does not mean every folder is ready.
 
 Before mounting the RAM disk, the SYSTEM boot task restores every configured
 redirect junction and its sibling backup on disk. If any restore fails (for
@@ -272,8 +275,11 @@ for install and uninstall; the saved settings belong to that account.
 The user watchdog shows a RAMDisk icon in the Windows notification area.
 Right-click for **Start** (or **Repair** if tasks or runtime need repair),
 **Stop**, and **Open Window**. Only Open Window launches the GUI.
-Stop asks for confirmation. The icon stays available after Stop while the
-watchdog runs. If the watchdog itself is absent, open RAMDisk from Start.
+RAMDisk allows one GUI window per interactive session: launching it again or
+choosing Open Window restores and focuses the existing window instead of
+opening another one. Stop asks for confirmation. The icon stays available
+after Stop while the watchdog runs. If the watchdog itself is absent, open
+RAMDisk from Start.
 
 `stop` unmounts and destroys RAM disk contents. The watchdog remains active to
 restore the previous user `TEMP` and `TMP` values and show a native popup.
@@ -333,6 +339,7 @@ problem may remain even with correct permissions.
 - Single interactive user. The monitor uses a native message box rather than a notification-center toast.
 - Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.
 - Folder restore failures keep the disk backup and leave TEMP/TMP on the SSD until the watchdog retries successfully. Pending restores are shown in the GUI and mirrored into `pending_redirect_restore`; fallback notifications include the concrete per-folder restore errors. Restored trees containing links that escape the restored folder or point to missing, cyclic, or `.staging-*` targets are rejected with the backup preserved.
+- The pinned MemFs Extended v3.5 backend uses 64 KiB allocation units. Every non-empty file consumes at least one 64 KiB unit, so redirecting caches with many tiny files (for example MBX or npm caches) can use many times more RAM disk capacity than their logical folder sizes show. Keep tiny-file-heavy caches on the SSD when RAM capacity is limited.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.
 

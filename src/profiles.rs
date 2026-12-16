@@ -1,6 +1,9 @@
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use ramdisk::config::Config;
 use std::sync::mpsc::Sender;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -19,16 +22,17 @@ struct Candidate {
     mbx: bool,
 }
 
-pub fn scan(tx: Sender<Profile>) {
+pub fn scan(tx: Sender<Profile>, config: Config) {
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let user_profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
-    scan_candidates(
+    scan_candidates_with_config(
         candidates(
             local_app_data.as_deref(),
             user_profile.as_deref(),
             app_data.as_deref(),
         ),
+        &config,
         tx,
     );
 }
@@ -101,12 +105,28 @@ fn candidates(
     candidates
 }
 
+#[cfg(test)]
 fn scan_candidates(candidates: Vec<Candidate>, tx: Sender<Profile>) {
+    scan_candidates_with_config(candidates, &Config::default(), tx);
+}
+
+fn measurement_root(path: &Path, config: &Config) -> Option<PathBuf> {
+    if is_safe_directory(path) {
+        return Some(path.to_path_buf());
+    }
+    // An active redirect replaces the source with a junction. Measure its regular
+    // RAM folder, but only after verifying the junction is RAMDisk's own target.
+    let target = crate::redirects::active_target(config, path.to_str()?).ok()??;
+    let target = PathBuf::from(target);
+    is_safe_directory(&target).then_some(target)
+}
+
+fn scan_candidates_with_config(candidates: Vec<Candidate>, config: &Config, tx: Sender<Profile>) {
     let mut detected = Vec::new();
     for candidate in candidates {
-        if !is_safe_directory(&candidate.path) {
+        let Some(root) = measurement_root(&candidate.path, config) else {
             continue;
-        }
+        };
 
         let profile = Profile {
             label: candidate.label,
@@ -120,11 +140,11 @@ fn scan_candidates(candidates: Vec<Candidate>, tx: Sender<Profile>) {
         if tx.send(profile.clone()).is_err() {
             return;
         }
-        detected.push((candidate, profile));
+        detected.push((root, profile));
     }
 
-    for (candidate, profile) in detected {
-        let Some((bytes, incomplete)) = directory_size(&candidate.path, &profile, &tx) else {
+    for (root, profile) in detected {
+        let Some((bytes, incomplete)) = directory_size(&root, &profile, &tx) else {
             return;
         };
         let size = format_size(bytes);
@@ -305,6 +325,24 @@ mod tests {
         ));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    #[ignore = "requires all nine redirected cache folders on the mounted RAM disk"]
+    fn live_scan_lists_active_redirected_profiles() {
+        let config = crate::settings::load().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || scan(tx, config));
+        let pending: Vec<_> = rx.into_iter().take(9).collect();
+        for profile in &pending {
+            assert_eq!(profile.size, "Calculating...");
+        }
+        let paths: std::collections::BTreeSet<_> = pending
+            .iter()
+            .map(|profile| profile.path.to_ascii_lowercase())
+            .collect();
+        assert_eq!(paths.len(), 9);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -342,6 +342,22 @@ enum SourceState {
     OtherReparse,
 }
 
+// Only expose a junction whose target is the exact RAMDisk target for this source.
+pub fn active_target(config: &Config, source: &str) -> Result<Option<String>, String> {
+    let source = normalize_redirect_folder(source)?;
+    match inspect_source(&source)? {
+        SourceState::Junction(actual) => {
+            let expected = target_path(config, &source)?;
+            Ok(if same_target(&actual, &expected) {
+                Some(actual)
+            } else {
+                None
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
 fn inspect_source(source: &str) -> Result<SourceState, String> {
     match fs::symlink_metadata(source) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SourceState::Missing),
@@ -1003,5 +1019,32 @@ mod tests {
             restored.into_inner(),
             vec![r"D:\Removed".to_string(), r"E:\Pending".to_string()]
         );
+    }
+
+    #[test]
+    fn active_target_matches_only_its_configured_junction_target() {
+        let root = scratch("active-target");
+        let source_dir = root.join("cache");
+        let config = Config {
+            drive_letter: 'Q',
+            ..Config::default()
+        };
+        let source = source_dir.to_string_lossy().into_owned();
+        assert_eq!(active_target(&config, &source).unwrap(), None);
+
+        let expected = target_path(&config, &source).unwrap();
+        create_junction(&source, &expected).unwrap();
+        assert_eq!(
+            active_target(&config, &source).unwrap(),
+            Some(expected.clone())
+        );
+        let other = Config {
+            drive_letter: 'Z',
+            ..config
+        };
+        assert_eq!(active_target(&other, &source).unwrap(), None);
+
+        fs::remove_dir(&source_dir).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 }

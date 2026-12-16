@@ -159,7 +159,8 @@ Open **Folders** to select detected cache folders or use **Add folder...**
 for a custom path. RAMDisk looks for MBX targets and incremental data,
 OpenCode's npm cache, npm-cache, Helium's default profile (Cache, Code Cache,
 GPUCache), and VS Code (Cache, CachedData) in their standard user locations.
-Detection does not enable redirects. Sizes are estimates, not limits on future
+Detection does not enable redirects. Selected profiles stay listed while
+redirected; their sizes are measured in the RAM disk target. Sizes are estimates, not limits on future
 writes. MBX builds can fill the RAM disk and may need to rebuild lost artifacts.
 Keep MBX targets on disk if you need the resulting binaries after shutdown.
 

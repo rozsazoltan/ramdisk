@@ -295,10 +295,11 @@ impl App {
         }
         self.profiles.clear();
         let ctx = self.ctx.clone();
+        let config = self.saved.clone();
         let (tx, rx) = mpsc::channel();
         self.profiles_rx = Some(rx);
         thread::spawn(move || {
-            crate::profiles::scan(tx);
+            crate::profiles::scan(tx, config);
             ctx.request_repaint();
         });
     }

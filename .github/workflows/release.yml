@@ -86,6 +86,10 @@ jobs:
           if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Windows installer missing.' }
           $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  ramdisk-windows-x64-setup.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
+          $portable = 'dist/ramdisk-windows-x64.exe'
+          Copy-Item -LiteralPath 'target/release/ramdisk.exe' -Destination $portable
+          $portableDigest = (Get-FileHash -LiteralPath $portable -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$portableDigest  ramdisk-windows-x64.exe" | Set-Content -LiteralPath "$portable.sha256" -Encoding ascii
 
       - name: Publish release
         env:
@@ -111,7 +115,7 @@ jobs:
             git push --atomic origin "HEAD:refs/heads/$env:DEFAULT_BRANCH" "refs/tags/$tag"
             if ($LASTEXITCODE -ne 0) { throw 'Cannot publish version commit and tag; review the branch and retry.' }
           }
-          $arguments = @('release', 'create', $tag, 'dist/ramdisk-windows-x64-setup.exe', 'dist/ramdisk-windows-x64-setup.exe.sha256', '--verify-tag', '--generate-notes')
+          $arguments = @('release', 'create', $tag, 'dist/ramdisk-windows-x64-setup.exe', 'dist/ramdisk-windows-x64-setup.exe.sha256', 'dist/ramdisk-windows-x64.exe', 'dist/ramdisk-windows-x64.exe.sha256', '--verify-tag', '--generate-notes')
           if ($env:PRERELEASE -eq 'true') { $arguments += '--prerelease' }
           gh @arguments
           if ($LASTEXITCODE -ne 0) { throw "Release upload failed. Retry with tag $tag after reviewing GitHub." }

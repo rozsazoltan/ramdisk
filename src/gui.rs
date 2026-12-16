@@ -42,7 +42,7 @@ enum Page {
     Setup,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
     Info,
     Success,
@@ -80,6 +80,14 @@ enum Confirm {
     Stop,
     Uninstall,
     WinFspUninstall,
+    Update,
+}
+
+enum UpdateCheck {
+    Checking,
+    Current,
+    Available(String),
+    Error(String),
 }
 
 struct Status {
@@ -111,6 +119,7 @@ enum JobKind {
     Apply,
     WinFspInstall,
     WinFspUninstall,
+    UpdatePrepare,
 }
 
 impl JobKind {
@@ -123,6 +132,7 @@ impl JobKind {
             Self::Apply => "Applying settings...",
             Self::WinFspInstall => "Installing WinFsp...",
             Self::WinFspUninstall => "Removing WinFsp...",
+            Self::UpdatePrepare => "Preparing update...",
         }
     }
 
@@ -135,6 +145,7 @@ impl JobKind {
             Self::Apply => "Settings apply",
             Self::WinFspInstall => "WinFsp installation",
             Self::WinFspUninstall => "WinFsp removal",
+            Self::UpdatePrepare => "Update preparation",
         }
     }
 }
@@ -170,6 +181,10 @@ pub struct App {
     job: Option<PendingJob>,
     profiles: Vec<crate::profiles::Profile>,
     profiles_rx: Option<Receiver<crate::profiles::Profile>>,
+    update_check: UpdateCheck,
+    update_attempts: u8,
+    update_rx: Option<Receiver<std::result::Result<Option<String>, String>>>,
+    close_for_update: bool,
 }
 
 impl App {
@@ -207,9 +222,14 @@ impl App {
             job: None,
             profiles: Vec::new(),
             profiles_rx: None,
+            update_check: UpdateCheck::Checking,
+            update_attempts: 0,
+            update_rx: None,
+            close_for_update: false,
         };
         app.refresh_async();
         app.check_dependencies_async();
+        app.check_update_async();
         app
     }
 
@@ -287,6 +307,124 @@ impl App {
             let _ = tx.send(read_dependencies(&backend));
             ctx.request_repaint();
         });
+    }
+
+    fn check_update_async(&mut self) {
+        if self.update_rx.is_some() || self.update_attempts >= crate::update::MAX_CHECK_ATTEMPTS {
+            return;
+        }
+        self.update_attempts += 1;
+        self.update_check = UpdateCheck::Checking;
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        thread::spawn(move || {
+            let result = crate::update::check_latest(env!("CARGO_PKG_VERSION"));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update(&mut self, version: String) {
+        if self.job.is_some() {
+            return;
+        }
+        let arguments = vec![
+            "update-prepare".to_string(),
+            "--version".to_string(),
+            version,
+            "--requester-pid".to_string(),
+            std::process::id().to_string(),
+        ];
+        self.spawn_job(JobKind::UpdatePrepare, move || {
+            let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            match win::run_elevated(&refs) {
+                Ok(()) => Notice::success("Update prepared. Closing RAMDisk to install it..."),
+                Err(error) => Notice::error(error.to_string()),
+            }
+        });
+    }
+
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy();
+        let mut retry = false;
+        let mut update = false;
+        card(ui, |ui| {
+            section_title(ui, "Updates");
+            ui.label(
+                RichText::new(format!(
+                    "Current version: v{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .size(13.0)
+                .color(MUTED),
+            );
+            match &self.update_check {
+                UpdateCheck::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking GitHub releases...").size(13.0).color(ACCENT));
+                    });
+                }
+                UpdateCheck::Current => {
+                    ui.label(RichText::new("RAMDisk is up to date.").size(13.0).color(SUCCESS));
+                }
+                UpdateCheck::Available(version) => {
+                    ui.label(
+                        RichText::new(format!("Update available: v{version}"))
+                            .size(14.0)
+                            .strong()
+                            .color(SUCCESS),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Update now closes the window, stops RAM disk tasks safely, installs the checksum-verified release, restarts tasks if they were running, and reopens the app.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                    if primary_button(ui, !busy, "Update now").clicked() {
+                        update = true;
+                    }
+                }
+                UpdateCheck::Error(error) => {
+                    ui.label(RichText::new(error).size(12.5).color(ERROR));
+                    let left = crate::update::MAX_CHECK_ATTEMPTS.saturating_sub(self.update_attempts);
+                    if left > 0 {
+                        if secondary_button(ui, !busy, "Retry").clicked() {
+                            retry = true;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{left} retry attempt{} left for this app launch.",
+                                if left == 1 { "" } else { "s" }
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Retry limit reached for this app launch to protect the GitHub API rate limit.")
+                                .size(12.0)
+                                .color(WARNING),
+                        );
+                    }
+                }
+            }
+            ui.label(
+                RichText::new(
+                    "A scheduled task checks once per day without opening the app; staged updates apply before the RAM disk service mounts on its next start.",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        if retry {
+            self.check_update_async();
+        }
+        if update {
+            self.confirm = Some(Confirm::Update);
+        }
     }
 
     fn scan_profiles(&mut self) {
@@ -437,6 +575,31 @@ impl App {
             _ => {}
         }
 
+        let update_result = self.update_rx.as_ref().map(|rx| match rx.try_recv() {
+            Ok(result) => Ok(Some(result)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(()),
+        });
+        match update_result {
+            Some(Ok(Some(Ok(Some(version))))) => {
+                self.update_rx = None;
+                self.update_check = UpdateCheck::Available(version);
+            }
+            Some(Ok(Some(Ok(None)))) => {
+                self.update_rx = None;
+                self.update_check = UpdateCheck::Current;
+            }
+            Some(Ok(Some(Err(error)))) => {
+                self.update_rx = None;
+                self.update_check = UpdateCheck::Error(error);
+            }
+            Some(Err(())) => {
+                self.update_rx = None;
+                self.update_check = UpdateCheck::Error("Update check stopped unexpectedly.".into());
+            }
+            _ => {}
+        }
+
         let job_result = self.job.as_ref().and_then(|job| match job.rx.try_recv() {
             Ok(notice) => Some((job.kind, Some(notice))),
             Err(TryRecvError::Empty) => None,
@@ -444,9 +607,16 @@ impl App {
         });
         if let Some((kind, outcome)) = job_result {
             self.job = None;
+            let close_for_update = kind == JobKind::UpdatePrepare
+                && outcome
+                    .as_ref()
+                    .is_some_and(|notice| notice.kind == NoticeKind::Success);
             self.notice = Some(outcome.unwrap_or_else(|| {
                 Notice::error(format!("{} stopped unexpectedly.", kind.name()))
             }));
+            if close_for_update {
+                self.close_for_update = true;
+            }
             match kind {
                 JobKind::Start | JobKind::Stop => self.refresh_async(),
                 JobKind::Install => {
@@ -460,6 +630,7 @@ impl App {
                 JobKind::WinFspInstall | JobKind::WinFspUninstall => {
                     self.check_dependencies_async();
                 }
+                JobKind::UpdatePrepare => {}
             }
         }
     }
@@ -605,6 +776,12 @@ impl App {
             Confirm::Stop => self.stop_ramdisk(),
             Confirm::Uninstall => self.uninstall(),
             Confirm::WinFspUninstall => self.run_winfsp_action(false),
+            Confirm::Update => {
+                if let UpdateCheck::Available(version) = &self.update_check {
+                    let version = version.clone();
+                    self.start_update(version);
+                }
+            }
         }
     }
 
@@ -811,6 +988,27 @@ impl App {
                 }
             });
         });
+        if let UpdateCheck::Available(version) = &self.update_check {
+            let version = version.clone();
+            let mut update_clicked = false;
+            ui.add_space(14.0);
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(format!("Update available: v{version}")).size(16.0).strong().color(SUCCESS));
+                        ui.label(RichText::new("Updates close and reopen RAMDisk after verified installation. See Setup for details.").size(12.5).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary_button(ui, !busy, "Update now").clicked() {
+                            update_clicked = true;
+                        }
+                    });
+                });
+            });
+            if update_clicked {
+                self.confirm = Some(Confirm::Update);
+            }
+        }
         ui.add_space(14.0);
         card(ui, |ui| {
             section_title(ui, "Session writes");
@@ -1537,6 +1735,8 @@ impl App {
                 }
             }
         });
+        ui.add_space(14.0);
+        self.update_section(ui);
         if pick_backend {
             match win::pick_backend() {
                 Ok(Some(path)) => {
@@ -1572,22 +1772,40 @@ impl App {
             self.confirm = None;
             return;
         }
-        let (title, message, action) = match confirm {
+        let (title, message, action): (&str, String, &str) = match confirm {
             Confirm::Stop => (
                 "Stop RAM disk?",
-                "Stopping unmounts the drive and discards every file stored there. The watchdog restores your original TEMP and TMP settings. Continue?",
+                "Stopping unmounts the drive and discards every file stored there. The watchdog restores your original TEMP and TMP settings. Continue?".into(),
                 "Stop",
             ),
             Confirm::Uninstall => (
                 "Uninstall tasks?",
-                "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Runtime files remain in the protected application folder.",
+                "This removes the RAMDisk tasks, unmounts the drive if needed, and restores your original TEMP and TMP settings. Runtime files remain in the protected application folder.".into(),
                 "Uninstall",
             ),
             Confirm::WinFspUninstall => (
                 "Uninstall WinFsp?",
-                "WinFsp is a shared system driver. Uninstalling removes it for every application on this PC. Remove RAMDisk tasks and stop the mounted drive first. Continue?",
+                "WinFsp is a shared system driver. Uninstalling removes it for every application on this PC. Remove RAMDisk tasks and stop the mounted drive first. Continue?".into(),
                 "Uninstall WinFsp",
             ),
+            Confirm::Update => {
+                let version = match &self.update_check {
+                    UpdateCheck::Available(version) => version.clone(),
+                    _ => "latest".into(),
+                };
+                (
+                    "Install update?",
+                    format!(
+                        "RAMDisk will close, stop any active RAM disk tasks safely, install v{version} after checksum verification, restart tasks that were running, and reopen the app.{}\n\nContinue?",
+                        if self.mounted {
+                            "\n\nThe RAM disk will be stopped; files stored only on the drive are lost."
+                        } else {
+                            ""
+                        }
+                    ),
+                    "Update",
+                )
+            }
         };
         let enabled = !self.busy();
         let mut choice: Option<Confirm> = None;
@@ -1610,7 +1828,12 @@ impl App {
                 ui.label(RichText::new(message).size(13.0).color(TEXT));
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(ui, enabled, action).clicked() {
+                    let clicked = if matches!(confirm, Confirm::Update) {
+                        primary_button(ui, enabled, action).clicked()
+                    } else {
+                        danger_button(ui, enabled, action).clicked()
+                    };
+                    if clicked {
                         choice = Some(confirm);
                     }
                     if secondary_button(ui, true, "Cancel").clicked() {
@@ -1651,6 +1874,9 @@ impl eframe::App for App {
         }
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.close_for_update {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         egui::Panel::left("sidebar")
             .exact_size(232.0)

@@ -30,6 +30,8 @@ mod gui;
 mod tray;
 #[cfg(windows)]
 mod tray_ui;
+#[cfg(windows)]
+mod update;
 
 #[cfg(windows)]
 fn main() {
@@ -49,7 +51,9 @@ fn main() {
             std::process::exit(1);
         }
         args.remove(0);
-    } else if !args.is_empty() && args[0] != "gui" {
+    } else if !args.is_empty()
+        && !matches!(args[0].as_str(), "gui" | "auto-update" | "update-install")
+    {
         windows::attach_console();
     }
     if let Err(error) = run(args) {
@@ -90,6 +94,9 @@ fn run(args: Vec<String>) -> windows::Result<()> {
         Ok(Command::Start) => tasks::start()?,
         Ok(Command::Stop) => tasks::stop()?,
         Ok(Command::Uninstall) => tasks::uninstall()?,
+        Ok(Command::AutoUpdate) => update::auto_update_task()?,
+        Ok(Command::UpdatePrepare(args)) => update::prepare_gui_update(&args)?,
+        Ok(Command::UpdateInstall(args)) => update::install_update_worker(&args)?,
         Ok(Command::Help) => help(),
         Err(error) => return Err(error.into()),
     }

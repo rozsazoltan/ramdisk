@@ -17,6 +17,9 @@ pub enum Command {
     Start,
     Stop,
     Uninstall,
+    AutoUpdate,
+    UpdatePrepare(Vec<String>),
+    UpdateInstall(Vec<String>),
 }
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -41,6 +44,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         [cmd] if cmd == "start" => Ok(Command::Start),
         [cmd] if cmd == "stop" => Ok(Command::Stop),
         [cmd] if cmd == "uninstall" => Ok(Command::Uninstall),
+        [cmd] if cmd == "auto-update" => Ok(Command::AutoUpdate),
+        [cmd, rest @ ..] if cmd == "update-prepare" => Ok(Command::UpdatePrepare(rest.to_vec())),
+        [cmd, rest @ ..] if cmd == "update-install" => Ok(Command::UpdateInstall(rest.to_vec())),
         _ => Err("Unknown command; use --help".into()),
     }
 }
@@ -89,6 +95,7 @@ mod tests {
             ("start", Command::Start),
             ("stop", Command::Stop),
             ("uninstall", Command::Uninstall),
+            ("auto-update", Command::AutoUpdate),
         ] {
             assert_eq!(parse(&args(&[arg])), Ok(command));
         }
@@ -100,5 +107,17 @@ mod tests {
         assert!(parse(&args(&["status", "extra"])).is_err());
         assert!(parse(&args(&["mount"])).is_err());
         assert!(parse(&args(&["install", "one", "two"])).is_err());
+    }
+
+    #[test]
+    fn parses_internal_update_commands() {
+        assert_eq!(
+            parse(&args(&["update-prepare", "--version", "2026.12.13"])),
+            Ok(Command::UpdatePrepare(vec!["--version".into(), "2026.12.13".into()]))
+        );
+        assert_eq!(
+            parse(&args(&["update-install", "--mode", "gui"])),
+            Ok(Command::UpdateInstall(vec!["--mode".into(), "gui".into()]))
+        );
     }
 }

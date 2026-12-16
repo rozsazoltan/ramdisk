@@ -25,13 +25,21 @@ CalVer: `prerelease` (the default) creates `YYYY.M.PATCH-rc.1`, and `stable`
 creates `YYYY.M.PATCH`. Each run advances the patch number. The workflow tests
 the CLI and builds the setup before it writes a release commit and tag. It
 publishes the installer and its SHA-256 file, marking the GitHub release as a
-prerelease only for `-rc.N` versions.
+prerelease only for `-rc.N` versions, along with `ramdisk-windows-x64.exe` and
+its `.sha256` file for in-app self-update.
 
 The tag, CLI output, Cargo package version, and Windows `ProductVersion` keep
 the full version string, including `-rc.N`. Windows file metadata uses four
 numeric fields: stable versions use `YYYY.M.PATCH.0`, and release candidates use
 `YYYY.M.PATCH.N`. The setup's `VersionInfoVersion` receives this numeric form
 while `AppVersion` receives the full canonical version.
+
+RAMDisk self-update uses the portable executable assets: launch checks are
+limited to one initial check plus two retries per app launch, and a daily
+scheduled task stages updates for installation before the service mounts on its
+next start. The app can also apply an update interactively after confirmation by
+closing itself, stopping tasks safely, replacing the verified files, recreating
+tasks, and reopening.
 
 If GitHub rejects the version commit, check default-branch protection and
 workflow token permissions. If a tag was created but the upload failed, rerun

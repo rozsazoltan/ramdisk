@@ -286,7 +286,7 @@ fn version(path: &Path) -> Result<(u16, u16, u16, u16)> {
     decode_fixed_version(bytes).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-fn sha256(bytes: &[u8]) -> Result<String> {
+pub(crate) fn sha256(bytes: &[u8]) -> Result<String> {
     let mut alg = ptr::null_mut();
     let mut hash = ptr::null_mut();
     let sha: Vec<u16> = OsStr::new("SHA256").encode_wide().chain(Some(0)).collect();

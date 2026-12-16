@@ -155,7 +155,7 @@ pub fn install(backend: &Path) -> Result<()> {
     if !root_exe.is_file() {
         return Err(format!("Controller executable not found: {}", root_exe.display()).into());
     }
-    let config = settings::load()?;
+    let mut config = settings::load()?;
     crate::redirects::validate_config(&config)?;
     if !backend.is_file() {
         return Err(format!("memefs not found: {}", backend.display()).into());
@@ -175,6 +175,7 @@ pub fn install(backend: &Path) -> Result<()> {
 
     if tasks_exist()? {
         stop_and_remove_restoring(&config)?;
+        config.pending_redirect_restore.clear();
     }
     if Path::new(&root).try_exists()? {
         return Err(format!("{root} is already mounted. Stop previous tasks first.").into());
@@ -242,8 +243,35 @@ pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
         return Err(format!("{root} is still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive.").into());
     }
     let restored = crate::redirects::restore_all(config);
+    for event in &restored.events {
+        crate::watchdog::log(event);
+    }
     if !restored.is_ok() {
+        let mut updated = config.clone();
+        crate::redirect_state::set_pending_from_failures(
+            &mut updated.pending_redirect_restore,
+            &restored.failed_folders,
+        );
+        if let Err(error) = updated.validate() {
+            crate::watchdog::log(&format!("Cannot validate pending restore state: {error}"));
+        } else if let Err(error) = crate::settings::save(&updated) {
+            crate::watchdog::log(&format!("Cannot save pending restore state: {error}"));
+        }
+        if let Err(error) = crate::redirect_state::save_current(
+            &updated.pending_redirect_restore,
+            &restored.errors,
+        ) {
+            crate::watchdog::log(&format!("Cannot save redirect restore state: {error}"));
+        }
         return Err(restored.describe_restore().into());
+    }
+    if !config.pending_redirect_restore.is_empty() {
+        let mut updated = config.clone();
+        updated.pending_redirect_restore.clear();
+        crate::settings::save(&updated)?;
+    }
+    if let Err(error) = crate::redirect_state::save_current(&[], &[]) {
+        crate::watchdog::log(&format!("Cannot save redirect restore state: {error}"));
     }
     Ok(())
 }

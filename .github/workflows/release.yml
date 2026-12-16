@@ -3,8 +3,15 @@ name: Release Windows installer
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: Release channel
+        type: choice
+        default: prerelease
+        options:
+          - prerelease
+          - stable
       retry_tag:
-        description: Existing CalVer tag to publish if an earlier upload failed
+        description: Existing CalVer tag (stable or -rc.N) to publish if an earlier upload failed
         type: string
         required: false
 
@@ -31,10 +38,11 @@ jobs:
       - name: Select CalVer
         id: calver
         env:
+          CHANNEL: ${{ inputs.channel }}
           RETRY_TAG: ${{ inputs.retry_tag }}
         run: |
           if ($env:RETRY_TAG) {
-            if ($env:RETRY_TAG -cnotmatch '^v[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)$') {
+            if ($env:RETRY_TAG -cnotmatch '^v[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
               throw 'Retry requires a canonical CalVer tag.'
             }
             $commit = git rev-list -n 1 "refs/tags/$env:RETRY_TAG"
@@ -44,13 +52,19 @@ jobs:
             git switch --detach $commit
             if ($LASTEXITCODE -ne 0) { throw 'Cannot check out the retry tag.' }
             $version = & ./tools/calver.ps1 -Mode ValidateTag -Tag $env:RETRY_TAG
-          } else {
+          } elseif ($env:CHANNEL -eq 'prerelease') {
+            $version = & ./tools/calver.ps1 -Mode Prepare -Prerelease
+          } elseif ($env:CHANNEL -eq 'stable') {
             $version = & ./tools/calver.ps1 -Mode Prepare
+          } else {
+            throw 'Unknown release channel.'
           }
-          if ($version -isnot [string] -or $version -cnotmatch '^[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)$') {
+          if ($version -isnot [string] -or $version -cnotmatch '^[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
             throw 'CalVer script did not return exactly one release version.'
           }
           "version=$version" >> $env:GITHUB_OUTPUT
+          $isPrerelease = if ($version -cmatch '-rc\.[1-9][0-9]*$') { 'true' } else { 'false' }
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
 
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
@@ -73,11 +87,12 @@ jobs:
           $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  ramdisk-windows-x64-setup.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
 
-      - name: Publish preview
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           VERSION: ${{ steps.calver.outputs.version }}
+          PRERELEASE: ${{ steps.calver.outputs.prerelease }}
           RETRY_TAG: ${{ inputs.retry_tag }}
         run: |
           $tag = "v$env:VERSION"
@@ -96,5 +111,7 @@ jobs:
             git push --atomic origin "HEAD:refs/heads/$env:DEFAULT_BRANCH" "refs/tags/$tag"
             if ($LASTEXITCODE -ne 0) { throw 'Cannot publish version commit and tag; review the branch and retry.' }
           }
-          gh release create $tag dist/ramdisk-windows-x64-setup.exe dist/ramdisk-windows-x64-setup.exe.sha256 --verify-tag --generate-notes --prerelease
+          $arguments = @('release', 'create', $tag, 'dist/ramdisk-windows-x64-setup.exe', 'dist/ramdisk-windows-x64-setup.exe.sha256', '--verify-tag', '--generate-notes')
+          if ($env:PRERELEASE -eq 'true') { $arguments += '--prerelease' }
+          gh @arguments
           if ($LASTEXITCODE -ne 0) { throw "Release upload failed. Retry with tag $tag after reviewing GitHub." }

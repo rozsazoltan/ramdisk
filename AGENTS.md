@@ -50,6 +50,6 @@ Test startup failures, crashes, insufficient memory, full disks, permission erro
 
 ## Versioning
 
-Use UTC CalVer (`YYYY.M.PATCH`) for releases. Follow Conventional Commits and Keep a Changelog.
+Use UTC CalVer (`YYYY.M.PATCH` for stable releases and `YYYY.M.PATCH-rc.N` for release candidates). Map prereleases to four numeric Windows file-version fields. Follow Conventional Commits and Keep a Changelog.
 
 Do not consider the application production-ready until fallback behavior, security boundaries, and Windows compatibility have been validated.

@@ -1,16 +1,36 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'ValidateTag')]
+    [ValidateSet('Prepare', 'ValidateTag', 'WindowsVersion')]
     [string] $Mode,
 
     [string] $Tag,
+
+    [string] $Version,
+
+    [switch] $Prerelease,
 
     [datetime] $UtcDate = [datetime]::UtcNow
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$canonicalPattern = '^(?<year>20\d{2})\.(?<month>[1-9]|1[0-2])\.(?<patch>0|[1-9]\d*)(?:-rc\.(?<rc>[1-9]\d*))?$'
+
+if ($Mode -eq 'WindowsVersion') {
+    if ($Version -cnotmatch $canonicalPattern) {
+        throw "Version is not canonical CalVer with optional -rc.N modifier: $Version"
+    }
+    $versionMatch = [regex]::Match($Version, $canonicalPattern)
+    if ([int64]$versionMatch.Groups['patch'].Value -gt 65535 -or
+        ($versionMatch.Groups['rc'].Success -and [int64]$versionMatch.Groups['rc'].Value -gt 65535)) {
+        throw "Version exceeds Windows file version bounds: $Version"
+    }
+    $build = if ($versionMatch.Groups['rc'].Success) { $versionMatch.Groups['rc'].Value } else { '0' }
+    Write-Output "$($versionMatch.Groups['year'].Value).$($versionMatch.Groups['month'].Value).$($versionMatch.Groups['patch'].Value).$build"
+    exit 0
+}
 
 $manifestPath = Join-Path (Get-Location) 'Cargo.toml'
 $lockPath = Join-Path (Get-Location) 'Cargo.lock'
@@ -30,11 +50,13 @@ $manifestVersion = $manifestMatches[0].Groups[1].Value
 $lockVersion = $lockMatches[0].Groups[1].Value
 
 if ($Mode -eq 'ValidateTag') {
-    if ($Tag -cnotmatch '^v(20\d{2})\.(1[0-2]|[1-9])\.(0|[1-9]\d*)$' -or
-        [int64]$Matches[3] -gt 65535) {
-        throw "Tag is not canonical CalVer: $Tag"
+    $tagMatch = [regex]::Match($Tag, '^v(?<year>20\d{2})\.(?<month>1[0-2]|[1-9])\.(?<patch>0|[1-9]\d*)(?:-rc\.(?<rc>[1-9]\d*))?$')
+    if (-not $tagMatch.Success -or
+        [int64]$tagMatch.Groups['patch'].Value -gt 65535 -or
+        ($tagMatch.Groups['rc'].Success -and [int64]$tagMatch.Groups['rc'].Value -gt 65535)) {
+        throw "Tag is not canonical CalVer with optional -rc.N modifier: $Tag"
     }
-    $version = $Matches[1..3] -join '.'
+    $version = $Tag.Substring(1)
     if ($manifestVersion -cne $version -or $lockVersion -cne $version) {
         throw "Cargo versions do not match tag $Tag."
     }
@@ -42,8 +64,7 @@ if ($Mode -eq 'ValidateTag') {
     exit 0
 }
 
-if ($manifestVersion -cne $lockVersion -or
-    $manifestVersion -cnotmatch '^20\d{2}\.(1[0-2]|[1-9])\.(0|[1-9]\d*)$') {
+if ($manifestVersion -cne $lockVersion -or $manifestVersion -cnotmatch $canonicalPattern) {
     throw 'Cargo.toml and Cargo.lock must contain the same canonical CalVer version.'
 }
 
@@ -54,15 +75,21 @@ $prefix = "$year.$month."
 $maximum = -1
 $tags = & git tag --list "v$prefix*"
 if ($LASTEXITCODE -ne 0) { throw 'git tag --list failed.' }
+$existingPattern = "^v$([regex]::Escape($prefix))(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$"
 foreach ($existingTag in $tags) {
-    if ($existingTag -cmatch "^v$([regex]::Escape($prefix))(0|[1-9]\d*)$") {
-        $suffix = [int64]$Matches[1]
-        if ($suffix -gt 65535) { throw "Tag patch exceeds Windows version limit: $existingTag" }
-        if ($suffix -gt $maximum) { $maximum = $suffix }
+    $existingMatch = [regex]::Match($existingTag, $existingPattern)
+    if ($existingMatch.Success) {
+        if ([int64]$existingMatch.Groups[1].Value -gt 65535 -or
+            ($existingMatch.Groups[2].Success -and [int64]$existingMatch.Groups[2].Value -gt 65535)) {
+            throw "Tag exceeds Windows version limit: $existingTag"
+        }
+        $patch = [int64]$existingMatch.Groups[1].Value
+        if ($patch -gt $maximum) { $maximum = $patch }
     }
 }
-$version = "$prefix$($maximum + 1)"
-if ($maximum -ge 65535) { throw "Next patch exceeds Windows version limit for $prefix" }
+$nextPatch = $maximum + 1
+if ($nextPatch -gt 65535) { throw "Next patch exceeds Windows version limit for $prefix" }
+$version = if ($Prerelease) { "$prefix$nextPatch-rc.1" } else { "$prefix$nextPatch" }
 $updatedManifest = [regex]::Replace($manifest, '(?m)^version = "[^"]+"(\r?)$', "version = `"$version`"`${1}")
 $updatedLock = [regex]::Replace($lock, '(?ms)(^\[\[package\]\]\s+name = "ramdisk"\s+version = ")[^"]+(")', "`${1}$version`$2")
 [IO.File]::WriteAllText($manifestPath, $updatedManifest)

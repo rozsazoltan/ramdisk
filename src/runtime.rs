@@ -56,7 +56,7 @@ const ADMIN_SIDS: [&str; 3] = [
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
 ];
 
-const RUNTIME_ENTRIES: [&str; 10] = [
+const RUNTIME_ENTRIES: [&str; 11] = [
     "ramdisk.exe",
     "memefs-x64.exe",
     "winfsp-x64.dll",
@@ -67,6 +67,7 @@ const RUNTIME_ENTRIES: [&str; 10] = [
     "manifest.json.tmp",
     "mount-task.xml",
     "watch-task.xml",
+    "update-task.xml",
 ];
 const APP_ENTRIES: [&str; 12] = [
     "statistics.csv",
@@ -791,7 +792,7 @@ pub fn protect_existing_file(path: &Path) -> Result<()> {
     )
 }
 
-fn write_protected_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_protected_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or("File path has no parent folder")?;
     let name = path
         .file_name()
@@ -1070,6 +1071,7 @@ mod tests {
     fn only_expected_managed_names_are_allowed() {
         assert!(is_allowed_runtime_entry("memefs-x64.exe"));
         assert!(is_allowed_runtime_entry("winfsp-x64.dll"));
+        assert!(is_allowed_runtime_entry("update-task.xml"));
         assert!(is_allowed_runtime_entry("MANIFEST.JSON"));
         assert!(!is_allowed_runtime_entry("foreign.txt"));
         assert!(is_allowed_app_entry("unins000.exe"));

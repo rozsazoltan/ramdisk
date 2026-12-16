@@ -1,8 +1,20 @@
-use std::{ffi::OsStr, io, mem, os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt}, path::PathBuf, process::{Child, Command, Output}, ptr};
+use std::{ffi::OsStr, fs, io, mem, os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Output}, ptr};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 type Handle = *mut std::ffi::c_void;
+
+#[repr(C)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
 
 #[repr(C)]
 struct BasicLimits {
@@ -18,6 +30,7 @@ struct ExtendedLimits { basic: BasicLimits, io: IoCounters, process_memory_limit
 #[link(name = "kernel32")]
 extern "system" {
     fn GetTickCount64() -> u64;
+    fn GetLocalTime(time: *mut SystemTime);
     fn AttachConsole(pid: u32) -> i32;
     fn FreeConsole() -> i32;
     fn GetStdHandle(kind: u32) -> Handle;
@@ -270,6 +283,21 @@ pub fn user_sid() -> Result<String> {
     Ok(sid.to_string())
 }
 pub fn uptime_ms() -> u64 { unsafe { GetTickCount64() } }
+pub fn local_date_time() -> (u16, u16, u16, u8, u8) {
+    let mut time: SystemTime = unsafe { mem::zeroed() };
+    unsafe { GetLocalTime(&mut time); }
+    (time.year, time.month, time.day, time.hour as u8, time.minute as u8)
+}
+pub fn file_replaceable(path: &Path) -> bool {
+    match fs::OpenOptions::new()
+        .access_mode(0x0001_0000) // DELETE
+        .share_mode(0x0000_0007)
+        .open(path)
+    {
+        Ok(_) => true,
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
+}
 
 pub fn require_user() -> Result<()> {
     if user_sid()? == "S-1-5-18" { return Err("Run this command as the interactive user, not SYSTEM".into()); }

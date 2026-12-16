@@ -21,11 +21,24 @@ background tasks. Selecting and installing dependency payloads inside setup is
 planned. Dependency versions change only with a RAMDisk release. The WinFsp
 driver requires administrator approval.
 
-RAMDisk will check for its own updates, verify the release before applying it,
-and keep the previous version recoverable if the update fails. Updates must
-preserve the application folder, settings, and original TEMP/TMP backup.
-Self-update is not yet available. The instructions below apply to the current
-source build and manual background task setup.
+RAMDisk checks its GitHub releases on launch and reports an available update in
+the app. Each app launch makes one update check and offers at most two manual
+retry attempts, limiting unauthenticated GitHub API requests to three per launch.
+A scheduled daily task also checks once per UTC day without launching the app and
+stages a newer release for installation before the RAM disk service mounts on its
+next start; automatic updates do not interrupt an active RAM disk.
+
+The **Update now** action in the app confirms the update, prepares the verified
+release, closes the app window, safely stops tasks, installs the new controller
+and protected runtime files, recreates tasks, restarts them if they were running,
+and reopens the app. The active RAM disk is stopped during this update; files
+stored only on the drive are lost. The previous version files are backed up
+under `%ProgramData%\RAMDisk\update` so a failed replacement can be rolled back.
+Updates require future GitHub releases to publish `ramdisk-windows-x64.exe` and
+its `.sha256` asset alongside the setup installer. The update executable and
+installer are not code-signed; the release checksum verifies file integrity, not
+publisher authenticity. The instructions below apply to source builds and manual
+background task setup.
 
 To prepare the original dependency installers for an offline machine, run this
 on a machine with internet access:

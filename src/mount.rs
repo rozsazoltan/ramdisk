@@ -9,6 +9,7 @@ fn manager_mount_point(drive: &str) -> String {
 pub fn run(sid: &str) -> Result<()> {
     win::require_admin()?;
     if !win::valid_sid(sid) || sid == "S-1-5-18" { return Err("Invalid interactive user SID".into()); }
+    if crate::update::before_service_start() { return Ok(()); }
     let config = crate::settings::load()?;
     let root = config.root();
     if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted; refusing to replace it").into()); }

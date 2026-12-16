@@ -22,7 +22,8 @@ free for public repositories, so no self-hosted runner setup is needed.
 After merging the stack, open **Actions → Release Windows installer → Run
 workflow** on the default branch. The workflow selects the next UTC CalVer,
 tests the CLI, and builds the setup before it writes a release commit and tag.
-It publishes the installer and its SHA-256 file as a GitHub prerelease.
+It publishes the installer and its SHA-256 file as a GitHub prerelease, along
+with `ramdisk-windows-x64.exe` and its `.sha256` file for in-app self-update.
 
 If GitHub rejects the version commit, check default-branch protection and
 workflow token permissions. If a tag was created but the prerelease upload

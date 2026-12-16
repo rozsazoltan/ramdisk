@@ -77,6 +77,9 @@ pub fn dispatch(action: Action) {
 
 fn execute(action: Action) -> win::Result<()> {
     if action == Action::Open {
+        if crate::instance::focus_existing() {
+            return Ok(());
+        }
         Command::new(runtime::verify_controller_for_elevation()?)
             .arg("gui")
             .spawn()?;

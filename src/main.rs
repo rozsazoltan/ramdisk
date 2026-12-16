@@ -32,6 +32,8 @@ mod tray;
 mod tray_ui;
 #[cfg(windows)]
 mod update;
+#[cfg(windows)]
+mod instance;
 
 #[cfg(windows)]
 fn main() {

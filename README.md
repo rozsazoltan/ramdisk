@@ -259,8 +259,11 @@ for install and uninstall; the saved settings belong to that account.
 The user watchdog shows a RAMDisk icon in the Windows notification area.
 Right-click for **Start** (or **Repair** if tasks or runtime need repair),
 **Stop**, and **Open Window**. Only Open Window launches the GUI.
-Stop asks for confirmation. The icon stays available after Stop while the
-watchdog runs. If the watchdog itself is absent, open RAMDisk from Start.
+RAMDisk allows one GUI window per interactive session: launching it again or
+choosing Open Window restores and focuses the existing window instead of
+opening another one. Stop asks for confirmation. The icon stays available
+after Stop while the watchdog runs. If the watchdog itself is absent, open
+RAMDisk from Start.
 
 `stop` unmounts and destroys RAM disk contents. The watchdog remains active to
 restore the previous user `TEMP` and `TMP` values and show a native popup.

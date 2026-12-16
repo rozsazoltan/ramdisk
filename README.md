@@ -139,6 +139,10 @@ Installation copies the controller, backend and the installed WinFsp `winfsp-x64
 
 By default the controller mounts global `R:` with an 8 GiB configured limit and creates `R:\Temp` and `R:\Folders`. SYSTEM and Administrators retain full access. The selected user receives root read/traverse permission and full control of TEMP and Folders. This does not guarantee compatibility with all installers.
 
+The elevated controller passes `-m \\.\R:` to MemFs for Windows Mount Manager registration.
+This lets Node.js and Bun resolve native `realpath` calls. The controller checks TEMP path
+resolution before signaling readiness. Existing drives pick up this change on the next mount.
+
 ## Session write estimates
 
 Overview and a manual **Stop** report logical writes to the RAM volume in

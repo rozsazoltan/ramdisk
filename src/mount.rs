@@ -1,6 +1,11 @@
 use crate::windows::{self as win, Result};
 use std::{env, fs, os::windows::process::CommandExt, path::Path, process::{Command, Stdio}, thread, time::{Duration, Instant}};
 
+fn manager_mount_point(drive: &str) -> String {
+    // WinFsp needs Mount Manager registration for DOS paths from GetFinalPathNameByHandleW.
+    format!(r"\\.\{drive}")
+}
+
 pub fn run(sid: &str) -> Result<()> {
     win::require_admin()?;
     if !win::valid_sid(sid) || sid == "S-1-5-18" { return Err("Invalid interactive user SID".into()); }
@@ -10,7 +15,7 @@ pub fn run(sid: &str) -> Result<()> {
     let exe = env::current_exe()?.with_file_name("memefs-x64.exe");
     let sddl = format!("O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FRFX;;;{sid})");
     let size = config.ram_bytes().to_string();
-    let mount_point = config.mount_point();
+    let mount_point = manager_mount_point(&config.mount_point());
     let temp = config.temp_dir();
     let folders = crate::redirects::folders_root(&config);
     let ready = config.ready_file();
@@ -32,6 +37,7 @@ pub fn run(sid: &str) -> Result<()> {
         fs::create_dir(dir)?;
         win::checked(win::system_tool("icacls.exe")?.arg(dir).args(["/grant:r", &format!("*{sid}:(OI)(CI)F")]))?;
     }
+    fs::canonicalize(&temp).map_err(|error| format!("Cannot resolve mounted TEMP path {temp}: {error}"))?;
     fs::write(&ready, b"ready")?;
     win::checked(win::system_tool("icacls.exe")?.arg(&ready).args(["/grant:r", &format!("*{sid}:(R)")]))?;
     let stats = crate::statistics::start(root);
@@ -39,5 +45,17 @@ pub fn run(sid: &str) -> Result<()> {
         if let Some(status) = child.try_wait()? { return Err(format!("memefs exited: {status}").into()); }
         fs::write(&ready, crate::statistics::heartbeat(&stats))?;
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_memefs_receives_the_mount_manager_prefix() {
+        let config = ramdisk::config::Config { drive_letter: 'Q', ..Default::default() };
+        assert_eq!(manager_mount_point(&config.mount_point()), r"\\.\Q:");
+        assert_eq!(config.temp_dir(), r"Q:\Temp");
     }
 }

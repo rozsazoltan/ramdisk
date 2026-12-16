@@ -27,10 +27,56 @@ struct IoCounters { read_operations: u64, write_operations: u64, other_operation
 #[repr(C)]
 struct ExtendedLimits { basic: BasicLimits, io: IoCounters, process_memory_limit: usize, job_memory_limit: usize, peak_process_memory: usize, peak_job_memory: usize }
 
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_physical: u64,
+    available_physical: u64,
+    total_page_file: u64,
+    available_page_file: u64,
+    total_virtual: u64,
+    available_virtual: u64,
+    available_extended: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub total: u64,
+    pub free: u64,
+}
+
+impl DiskSpace {
+    pub fn used(self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+    pub fn used_percent(self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.used() as f64 * 100.0 / self.total as f64
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryStatus {
+    pub load_percent: u32,
+    pub total_physical: u64,
+    pub available_physical: u64,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetTickCount64() -> u64;
     fn GetLocalTime(time: *mut SystemTime);
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_available: *mut u64,
+        total: *mut u64,
+        total_free: *mut u64,
+    ) -> i32;
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
     fn AttachConsole(pid: u32) -> i32;
     fn FreeConsole() -> i32;
     fn GetStdHandle(kind: u32) -> Handle;
@@ -297,6 +343,40 @@ pub fn file_replaceable(path: &Path) -> bool {
         Ok(_) => true,
         Err(error) => error.kind() == io::ErrorKind::NotFound,
     }
+}
+pub fn disk_space(path: &str) -> Result<DiskSpace> {
+    let name = wide(path);
+    let mut free_available = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            name.as_ptr(),
+            &mut free_available,
+            &mut total,
+            &mut total_free,
+        )
+    } == 0
+    {
+        return Err(format!("Could not read capacity for {path}: {}", io::Error::last_os_error()).into());
+    }
+    let free = if free_available > 0 { free_available } else { total_free };
+    if total == 0 || free > total {
+        return Err(format!("Invalid capacity reported for {path}").into());
+    }
+    Ok(DiskSpace { total, free })
+}
+pub fn memory_status() -> Result<MemoryStatus> {
+    let mut status: MemoryStatusEx = unsafe { mem::zeroed() };
+    status.length = mem::size_of::<MemoryStatusEx>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(format!("Could not read memory status: {}", io::Error::last_os_error()).into());
+    }
+    Ok(MemoryStatus {
+        load_percent: status.memory_load,
+        total_physical: status.total_physical,
+        available_physical: status.available_physical,
+    })
 }
 
 pub fn require_user() -> Result<()> {

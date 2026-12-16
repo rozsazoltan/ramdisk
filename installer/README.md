@@ -20,15 +20,31 @@ Setup 6 (`ISCC.exe`). Rust comes from `mise.toml` via jdx/mise. The jobs are
 free for public repositories, so no self-hosted runner setup is needed.
 
 After merging the stack, open **Actions → Release Windows installer → Run
-workflow** on the default branch. The workflow selects the next UTC CalVer,
-tests the CLI, and builds the setup before it writes a release commit and tag.
-It publishes the installer and its SHA-256 file as a GitHub prerelease, along
-with `ramdisk-windows-x64.exe` and its `.sha256` file for in-app self-update.
+workflow** on the default branch. The `channel` input selects the next UTC
+CalVer: `prerelease` (the default) creates `YYYY.M.PATCH-rc.1`, and `stable`
+creates `YYYY.M.PATCH`. Each run advances the patch number. The workflow tests
+the CLI and builds the setup before it writes a release commit and tag. It
+publishes the installer and its SHA-256 file, marking the GitHub release as a
+prerelease only for `-rc.N` versions, along with `ramdisk-windows-x64.exe` and
+its `.sha256` file for in-app self-update.
+
+The tag, CLI output, Cargo package version, and Windows `ProductVersion` keep
+the full version string, including `-rc.N`. Windows file metadata uses four
+numeric fields: stable versions use `YYYY.M.PATCH.0`, and release candidates use
+`YYYY.M.PATCH.N`. The setup's `VersionInfoVersion` receives this numeric form
+while `AppVersion` receives the full canonical version.
+
+RAMDisk self-update uses the portable executable assets: launch checks are
+limited to one initial check plus two retries per app launch, and a daily
+scheduled task stages updates for installation before the service mounts on its
+next start. The app can also apply an update interactively after confirmation by
+closing itself, stopping tasks safely, replacing the verified files, recreating
+tasks, and reopening.
 
 If GitHub rejects the version commit, check default-branch protection and
-workflow token permissions. If a tag was created but the prerelease upload
-failed, rerun with the existing tag in the `retry_tag` field. The retry checks
-that the tag is on the default branch and matches both Cargo files.
+workflow token permissions. If a tag was created but the upload failed, rerun
+with the existing stable or `-rc.N` tag in the `retry_tag` field. The retry
+checks that the tag is on the default branch and matches both Cargo files.
 
 The installer is not signed for unattended upgrades. The checksum is a file
 integrity check, not a publisher signature.

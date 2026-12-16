@@ -65,6 +65,10 @@ pub fn tasks_exist() -> Result<bool> {
     Ok(exists(MOUNT_TASK)? || exists(WATCH_TASK)?)
 }
 
+pub fn both_tasks_exist() -> Result<bool> {
+    Ok(exists(MOUNT_TASK)? && exists(WATCH_TASK)?)
+}
+
 fn create_tasks(config: &Config) -> Result<()> {
     let sid = win::user_sid()?;
     let app_dir = runtime::app_dir()?;

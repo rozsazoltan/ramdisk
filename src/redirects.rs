@@ -1,6 +1,7 @@
 use crate::{runtime, windows as win};
 use ramdisk::config::{normalize_redirect_folder, same_redirect_folder, Config};
 use std::{
+    collections::HashSet,
     ffi::{c_void, OsStr},
     fs, io,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
@@ -640,6 +641,98 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
     }
 }
 
+fn remove_tree(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse(&meta) {
+        return if meta.is_dir() {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove_tree(&entry?.path())?;
+        }
+        if meta.permissions().readonly() {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+        fs::remove_dir(path)
+    } else {
+        if meta.permissions().readonly() {
+            let mut permissions = fs::metadata(path)?.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+        }
+        fs::remove_file(path)
+    }
+}
+
+fn cleanup_unused_targets_in(root: &Path, allowed: &HashSet<String>, outcome: &mut Outcome) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            outcome
+                .errors
+                .push(format!("Cannot scan RAM target folder {}: {error}", root.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                outcome
+                    .errors
+                    .push(format!("Cannot scan RAM target folder {}: {error}", root.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if allowed.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                outcome.errors.push(format!(
+                    "Cannot inspect unused RAM disk target {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if is_reparse(&meta) || !meta.is_dir() {
+            continue;
+        }
+        match remove_tree(&path) {
+            Ok(()) => outcome.changed += 1,
+            Err(error) => outcome.errors.push(format!(
+                "Cannot remove unused RAM disk target {}: {error}",
+                path.display()
+            )),
+        }
+    }
+}
+
+fn cleanup_unused_targets(config: &Config, outcome: &mut Outcome) {
+    let allowed: HashSet<String> = config
+        .redirect_folders
+        .iter()
+        .filter_map(|folder| target_path(config, folder).ok())
+        .filter_map(|target| {
+            Path::new(&target)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+        })
+        .collect();
+    cleanup_unused_targets_in(Path::new(&folders_root(config)), &allowed, outcome);
+}
+
 pub fn apply_all(config: &Config) -> Outcome {
     let mut outcome = Outcome::default();
     for folder in &config.redirect_folders {
@@ -753,7 +846,11 @@ fn reconcile_with(
 }
 
 pub fn reconcile(previous: &Config, current: &Config) -> Outcome {
-    reconcile_with(previous, current, restore_all, apply_all)
+    let mut outcome = reconcile_with(previous, current, restore_all, apply_all);
+    if outcome.is_ok() {
+        cleanup_unused_targets(current, &mut outcome);
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -1019,6 +1116,35 @@ mod tests {
             restored.into_inner(),
             vec![r"D:\Removed".to_string(), r"E:\Pending".to_string()]
         );
+    }
+
+    #[test]
+    fn unused_target_cleanup_removes_orphans_and_keeps_active_targets() {
+        let root = scratch("unused-targets");
+        let active = root.join("aaaaaaaaaaaaaaaa");
+        let orphan = root.join("bbbbbbbbbbbbbbbb");
+        fs::create_dir(&active).unwrap();
+        fs::write(active.join("keep.bin"), b"active").unwrap();
+        fs::create_dir_all(orphan.join("nested")).unwrap();
+        let readonly = orphan.join("nested").join("cache.bin");
+        fs::write(&readonly, b"stale").unwrap();
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+
+        let allowed = HashSet::from(["aaaaaaaaaaaaaaaa".to_string()]);
+        let mut outcome = Outcome::default();
+        cleanup_unused_targets_in(&root, &allowed, &mut outcome);
+
+        assert!(outcome.is_ok());
+        assert_eq!(outcome.changed, 1);
+        assert!(active.join("keep.bin").is_file());
+        assert!(!orphan.exists());
+
+        let mut missing = Outcome::default();
+        cleanup_unused_targets_in(&root.join("missing"), &allowed, &mut missing);
+        assert!(missing.is_ok());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

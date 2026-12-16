@@ -187,7 +187,10 @@ Close applications using the selected folders, then choose **Save & apply**.
 When only the folder selection changes, the running watchdog applies it
 without restarting the RAM disk. If the disk is stopped, start it first.
 The watchdog retries busy folders and restores removed redirects before
-applying new ones. Saving the selection does not mean every folder is ready.
+applying new ones. Removing a redirect also deletes its RAM disk target after
+files are unlocked, and reconciliation removes unreferenced target folders
+under `R:\Folders`, reclaiming space that is no longer occupied. Saving the
+selection does not mean every folder is ready.
 
 The watchdog replaces each selected folder with a directory
 junction into `R:\Folders`. The original folder is first renamed to a sibling
@@ -319,6 +322,7 @@ problem may remain even with correct permissions.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
 - Single interactive user. The monitor uses a native message box rather than a notification-center toast.
 - Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.
+- The pinned MemFs Extended v3.5 backend uses 64 KiB allocation units. Every non-empty file consumes at least one 64 KiB unit, so redirecting caches with many tiny files (for example MBX or npm caches) can use many times more RAM disk capacity than their logical folder sizes show. Keep tiny-file-heavy caches on the SSD when RAM capacity is limited.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.
 

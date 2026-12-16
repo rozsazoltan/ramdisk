@@ -1278,7 +1278,7 @@ impl App {
             section_title(ui, "Important");
             ui.label(
                 RichText::new(
-                    "Original folder contents stay on disk and return when redirection is removed. Changes made while redirected are volatile and are not copied to the original folder. The watchdog retries busy folders; close programs using them to finish. System folders and whole user profile folders are refused.",
+                    "Original folder contents stay on disk and return when redirection is removed. Changes made while redirected are volatile and are not copied to the original folder. The watchdog retries busy folders; close programs using them to finish. Removing a redirect also deletes its RAM disk target after files are unlocked, reclaiming unused space. MemFs allocates 64 KiB units, so many tiny cache files use much more space than their logical sizes show. System folders and whole user profile folders are refused.",
                 )
                 .size(13.0)
                 .color(MUTED),

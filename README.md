@@ -234,6 +234,12 @@ The extra fallback message is appended to fallback notifications.
 Install/start/stop/uninstall require elevation. Use the same Windows account
 for install and uninstall; the saved settings belong to that account.
 
+The user watchdog shows a RAMDisk icon in the Windows notification area.
+Right-click for **Start** (or **Repair** if tasks or runtime need repair),
+**Stop**, and **Open Window**. Only Open Window launches the GUI.
+Stop asks for confirmation. The icon stays available after Stop while the
+watchdog runs. If the watchdog itself is absent, open RAMDisk from Start.
+
 `stop` unmounts and destroys RAM disk contents. The watchdog remains active to
 restore the previous user `TEMP` and `TMP` values and show a native popup.
 The watchdog reads the settings from `%ProgramData%\RAMDisk\config.json` and
@@ -289,7 +295,7 @@ problem may remain even with correct permissions.
 - Windows process environments are inherited snapshots. Registry changes and WM_SETTINGCHANGE cannot force existing applications to change TEMP. Sign out or restart affected apps.
 - During the first 60 seconds of Windows uptime, the watchdog defers one alert for a timeout after successful readback. Disk fallback is immediate. The next failed probe raises the alert; returning to RAM still requires two consecutive successful probes.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
-- Single interactive user and no tray UI. The monitor uses a native message box rather than a notification-center toast.
+- Single interactive user. The monitor uses a native message box rather than a notification-center toast.
 - Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.
 - Job assignment may fail under restrictive Task Scheduler job policies; this fails the mount rather than leaving an unmanaged backend. A very short spawn/assign race remains.
 - SYSTEM and watchdog task behavior, ACLs, WinFsp compatibility, and Task Scheduler XML need Windows runtime validation. No Windows binary is supplied.

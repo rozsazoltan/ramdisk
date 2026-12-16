@@ -26,6 +26,10 @@ mod redirects;
 mod profiles;
 #[cfg(windows)]
 mod gui;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod tray_ui;
 
 #[cfg(windows)]
 fn main() {

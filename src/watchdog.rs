@@ -195,6 +195,13 @@ pub fn run() -> Result<()> {
             // Keep this process independent of its inherited TEMP values.
             env::set_var("TEMP", &ssd);
             env::set_var("TMP", &ssd);
+            if let Err(error) = thread::Builder::new().name("tray".into()).spawn(|| {
+                if let Err(error) = crate::tray_ui::run() {
+                    log(&format!("Tray unavailable: {error}"));
+                }
+            }) {
+                log(&format!("Tray thread unavailable: {error}"));
+            }
             monitor(&config, &mut pending_redirect_restore)
         }
         Err(error) => Err(error),

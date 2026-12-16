@@ -1797,7 +1797,7 @@ fn read_dependencies(backend: &str) -> DependencyStatus {
     }
 }
 
-fn wait_for(config: &Config, want_mounted: bool) -> bool {
+pub(crate) fn wait_for(config: &Config, want_mounted: bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let present = Path::new(&config.root()).exists();

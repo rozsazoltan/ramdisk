@@ -143,6 +143,13 @@ pub fn pick_folder(title: &str) -> Result<Option<String>> {
     let len = path.iter().position(|&c| c == 0).ok_or("Invalid folder path")?;
     Ok(Some(String::from_utf16(&path[..len])?))
 }
+pub fn confirm_stop() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO};
+    let text = wide("Stopping destroys all RAM disk contents. Close applications using the drive first. Stop RAMDisk?");
+    let title = wide("Stop RAMDisk");
+    unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
+}
+
 pub fn message_box(title: &str, message: &str) {
     let msg = wide(message);
     let caption = wide(title);

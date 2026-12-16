@@ -58,7 +58,7 @@ jobs:
       - name: Build and verify the preview installer
         run: |
           $manifest = Get-Content -LiteralPath Cargo.toml -Raw
-          if ($manifest -cnotmatch '(?m)^version = "(?<version>[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*))"\r?$') {
+          if ($manifest -cnotmatch '(?m)^version = "(?<version>[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?)"\r?$') {
             throw 'Cargo.toml does not declare a canonical CalVer version.'
           }
           $version = $Matches.version
@@ -71,7 +71,8 @@ jobs:
           $setup = Get-Item -LiteralPath 'dist/ramdisk-windows-x64-setup.exe'
           $info = $setup.VersionInfo
           $fileVersion = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
-          if ($info.ProductVersion.Trim() -cne $version -or $fileVersion -cne "$version.0" -or
+          $expectedFileVersion = (& ./tools/calver.ps1 -Mode WindowsVersion -Version $version | Out-String).Trim()
+          if ($info.ProductVersion.Trim() -cne $version -or $fileVersion -cne $expectedFileVersion -or
               $info.FileDescription.Trim() -cne 'RAMDisk Setup') {
             throw "Unexpected installer metadata: $($info.ProductVersion), $fileVersion, $($info.FileDescription)"
           }

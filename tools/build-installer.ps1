@@ -6,12 +6,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-if ($Version -notmatch '^(?<year>\d{4})\.(?<month>[1-9]|1[0-2])\.(?<patch>0|[1-9]\d*)$') {
-    throw "Version must use UTC CalVer YYYY.M.PATCH: $Version"
+$fileVersion = & (Join-Path $PSScriptRoot 'calver.ps1') -Mode WindowsVersion -Version $Version
+if ($fileVersion -isnot [string] -or
+    $fileVersion -cnotmatch '^(?<year>\d{4})\.(?<month>[1-9]|1[0-2])\.(?<patch>0|[1-9]\d*)\.(?<build>0|[1-9]\d*)$') {
+    throw "Version must use UTC CalVer YYYY.M.PATCH or YYYY.M.PATCH-rc.N: $Version"
 }
 $year = [int]$Matches.year
-$patch = [long]$Matches.patch
-if ($year -lt 2000 -or $year -gt 2099 -or $patch -gt 65535) {
+if ($year -lt 2000 -or $year -gt 2099) {
     throw "Version exceeds Windows installer version bounds: $Version"
 }
 
@@ -54,7 +55,7 @@ if (Test-Path -LiteralPath $output) {
 }
 
 $iss = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\installer\ramdisk.iss'))
-& $compiler "/DMyAppVersion=$Version" "/DExecutablePath=$executable" "/DMyIconPath=$icon" "/DOutputDirectory=$outputDirectory" $iss
+& $compiler "/DMyAppVersion=$Version" "/DMyFileVersion=$fileVersion" "/DExecutablePath=$executable" "/DMyIconPath=$icon" "/DOutputDirectory=$outputDirectory" $iss
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup compilation failed with exit code $LASTEXITCODE."
 }

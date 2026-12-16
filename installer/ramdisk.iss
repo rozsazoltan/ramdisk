@@ -1,6 +1,9 @@
 #ifndef MyAppVersion
   #error MyAppVersion must be supplied by build-installer.ps1
 #endif
+#ifndef MyFileVersion
+  #error MyFileVersion must be supplied by build-installer.ps1
+#endif
 #ifndef MyIconPath
   #error MyIconPath must be supplied by build-installer.ps1
 #endif
@@ -12,7 +15,7 @@
 AppId={{E68CC62B-8044-4B5F-99BE-B915A0B4B489}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-VersionInfoVersion={#MyAppVersion}
+VersionInfoVersion={#MyFileVersion}
 DefaultDirName={autopf}\RAMDisk
 DefaultGroupName=RAMDisk
 UninstallDisplayName={#MyAppName}

@@ -17,6 +17,7 @@ struct ExtendedLimits { basic: BasicLimits, io: IoCounters, process_memory_limit
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetTickCount64() -> u64;
     fn AttachConsole(pid: u32) -> i32;
     fn FreeConsole() -> i32;
     fn GetStdHandle(kind: u32) -> Handle;
@@ -261,6 +262,8 @@ pub fn user_sid() -> Result<String> {
     let sid = text.split('"').find(|s| valid_sid(s)).ok_or("Could not read Windows user SID")?;
     Ok(sid.to_string())
 }
+pub fn uptime_ms() -> u64 { unsafe { GetTickCount64() } }
+
 pub fn require_user() -> Result<()> {
     if user_sid()? == "S-1-5-18" { return Err("Run this command as the interactive user, not SYSTEM".into()); }
     Ok(())

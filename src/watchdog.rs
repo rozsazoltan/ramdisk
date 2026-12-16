@@ -109,6 +109,17 @@ fn only_verified_readback_extends_the_probe_deadline() {
     assert_eq!(probe_limit(true), Duration::from_secs(5));
 }
 
+#[derive(Debug)]
+struct ReadbackTimeout;
+
+impl std::fmt::Display for ReadbackTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RAM disk probe timed out after 5 seconds during rename or cleanup after successful readback")
+    }
+}
+
+impl std::error::Error for ReadbackTimeout {}
+
 fn check_health() -> Result<()> {
     let job = win::Job::new().map_err(|e| format!("Create probe job: {e}"))?;
     let mut child = Command::new(env::current_exe()?).arg("probe")
@@ -133,11 +144,8 @@ fn check_health() -> Result<()> {
         }
         if elapsed >= probe_limit(readback) {
             let _ = child.kill();
-            return Err(if readback {
-                "RAM disk probe timed out after 5 seconds during rename or cleanup after successful readback"
-            } else {
-                "RAM disk probe timed out after 3 seconds before confirming readback"
-            }.into());
+            if readback { return Err(ReadbackTimeout.into()); }
+            return Err("RAM disk probe timed out after 3 seconds before confirming readback".into());
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -281,7 +289,32 @@ mod tests {
     }
 }
 
+#[derive(Default)]
+enum StartupRetry {
+    #[default]
+    Available,
+    Pending,
+    Used,
+}
+
+impl StartupRetry {
+    fn should_notify(&mut self, late_timeout: bool, uptime_ms: u64, due: bool) -> bool {
+        match self {
+            Self::Available if late_timeout && uptime_ms < 60_000 => {
+                *self = Self::Pending;
+                false
+            }
+            Self::Pending => {
+                *self = Self::Used;
+                true
+            }
+            _ => due,
+        }
+    }
+}
+
 fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
+    let mut retry = StartupRetry::default();
     let started = Instant::now();
     let ram_temp = config.temp_dir();
     let mut desired = config.clone();
@@ -312,6 +345,10 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
         }
         let health = check_health();
         if health.is_ok() {
+            if matches!(retry, StartupRetry::Pending) {
+                retry = StartupRetry::Used;
+                log("Startup probe retry passed");
+            }
             good = good.saturating_add(1);
             if *pending_restore {
                 let restore_config = redirect_restore_config(&tracked, &desired);
@@ -363,7 +400,14 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
             }
         } else if let Err(reason) = health {
             good = 0;
-            let notify = !notified && (ram || started.elapsed() >= Duration::from_secs(30));
+            let notify = !notified && retry.should_notify(
+                reason.is::<ReadbackTimeout>(),
+                win::uptime_ms(),
+                ram || started.elapsed() >= Duration::from_secs(30),
+            );
+            if matches!(retry, StartupRetry::Pending) {
+                log(&format!("Startup fallback: {reason}; retrying on the next health check"));
+            }
             if notify {
                 log(&format!("Fallback reason: {reason}"));
             }

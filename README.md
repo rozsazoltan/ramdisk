@@ -283,6 +283,7 @@ problem may remain even with correct permissions.
 ## Known limitations
 
 - Windows process environments are inherited snapshots. Registry changes and WM_SETTINGCHANGE cannot force existing applications to change TEMP. Sign out or restart affected apps.
+- During the first 60 seconds of Windows uptime, the watchdog defers one alert for a timeout after successful readback. Disk fallback is immediate. The next failed probe raises the alert; returning to RAM still requires two consecutive successful probes.
 - Boot/logon races and a forcibly stopped watchdog can leave a stale registry path. A full RAM disk or stalled filesystem triggers best-effort fallback; the probe has a timeout but Windows kernel I/O may still delay cleanup. Forced system shutdown cannot guarantee a registry reset. This is not a transparent filesystem-level fallback.
 - Single interactive user and no tray UI. The monitor uses a native message box rather than a notification-center toast.
 - Folder redirection uses NTFS directory junctions and sibling backup folders. It has not been live-tested with browsers, build caches, locked folders, forced shutdowns, or fallback recovery yet; close programs using a folder if enabling or restoring fails. Files written while redirected are not copied back to disk.

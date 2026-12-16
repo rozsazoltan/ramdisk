@@ -102,6 +102,67 @@ fn candidates(
         });
     }
 
+    for (root, entries) in [
+        (
+            local_app_data,
+            &[
+                ("Helium ShaderCache", r"imput\Helium\User Data\ShaderCache"),
+                ("NVIDIA DXCache", r"NVIDIA\DXCache"),
+                ("NVIDIA GLCache", r"NVIDIA\GLCache"),
+                ("DirectX Shader Cache", "D3DSCache"),
+                ("uv cache", r"uv\cache"),
+            ][..],
+        ),
+        (
+            user_profile,
+            &[(
+                "NVIDIA DXCache (LocalLow)",
+                r"AppData\LocalLow\NVIDIA\DXCache",
+            )][..],
+        ),
+        (
+            app_data,
+            &[
+                ("OpenCode Desktop Cache", r"ai.opencode.desktop\Cache"),
+                (
+                    "OpenCode Desktop Code Cache",
+                    r"ai.opencode.desktop\Code Cache",
+                ),
+                ("OpenCode Desktop GPUCache", r"ai.opencode.desktop\GPUCache"),
+                (
+                    "OpenCode Desktop ShaderCache",
+                    r"ai.opencode.desktop\ShaderCache",
+                ),
+                (
+                    "Messenger Next Cache",
+                    r"messenger-next\EBWebView\Default\Cache",
+                ),
+                (
+                    "Messenger Next Code Cache",
+                    r"messenger-next\EBWebView\Default\Code Cache",
+                ),
+                (
+                    "Messenger Next GPUCache",
+                    r"messenger-next\EBWebView\Default\GPUCache",
+                ),
+                (
+                    "Messenger Next GPUPersistentCache",
+                    r"messenger-next\EBWebView\GPUPersistentCache",
+                ),
+                ("VS Code Code Cache", r"Code\Code Cache"),
+                ("VS Code GPUCache", r"Code\GPUCache"),
+            ][..],
+        ),
+    ] {
+        if let Some(root) = root {
+            candidates.extend(entries.iter().map(|&(label, path)| Candidate {
+                label,
+                path: root.join(path),
+                mbx: false,
+            }));
+        }
+    }
+
     candidates
 }
 
@@ -328,12 +389,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires all nine redirected cache folders on the mounted RAM disk"]
+    #[ignore = "requires all 25 cache folders, including active RAM disk redirects"]
     fn live_scan_lists_active_redirected_profiles() {
         let config = crate::settings::load().unwrap();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || scan(tx, config));
-        let pending: Vec<_> = rx.into_iter().take(9).collect();
+        let pending: Vec<_> = rx.into_iter().take(25).collect();
         for profile in &pending {
             assert_eq!(profile.size, "Calculating...");
         }
@@ -341,7 +402,7 @@ mod tests {
             .iter()
             .map(|profile| profile.path.to_ascii_lowercase())
             .collect();
-        assert_eq!(paths.len(), 9);
+        assert_eq!(paths.len(), 25);
         worker.join().unwrap();
     }
 
@@ -352,7 +413,12 @@ mod tests {
         let roaming = Path::new("C:\\Users\\test\\AppData\\Roaming");
         let candidates = candidates(Some(local), Some(user), Some(roaming));
 
-        assert_eq!(candidates.len(), 9);
+        assert_eq!(candidates.len(), 25);
+        let paths: std::collections::BTreeSet<_> = candidates.iter().map(|c| &c.path).collect();
+        assert_eq!(paths.len(), 25);
+        assert!(paths.contains(&local.join(r"imput\Helium\User Data\ShaderCache")));
+        assert!(paths.contains(&user.join(r"AppData\LocalLow\NVIDIA\DXCache")));
+        assert!(paths.contains(&roaming.join(r"messenger-next\EBWebView\GPUPersistentCache")));
         assert_eq!(candidates[0].path, local.join("mbx").join("targets"));
         assert_eq!(candidates[1].path, local.join("mbx").join("incremental"));
         assert!(candidates[0].mbx && candidates[1].mbx);

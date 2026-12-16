@@ -44,6 +44,17 @@ pub fn restore() -> Result<()> {
 // Probe in an isolated child so a stalled file system cannot block the watchdog.
 pub fn probe() -> Result<()> {
     let config = crate::settings::load().map_err(|e| format!("Load probe settings: {e}"))?;
+    let result = probe_inner(&config);
+    if env::var_os("RAMDISK_PROBE_REPORT").is_some() {
+        if let Ok(space) = win::disk_space(&config.root()) {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "capacity {} {}", space.total, space.free);
+            let _ = out.flush();
+        }
+    }
+    result
+}
+fn probe_inner(config: &Config) -> Result<()> {
     let age = fs::metadata(config.ready_file()).and_then(|m| m.modified())
         .map_err(|e| format!("Read heartbeat {}: {e}", config.ready_file()))?
         .elapsed().map_err(|e| format!("Heartbeat timestamp is in the future: {e}"))?;
@@ -120,23 +131,104 @@ impl std::fmt::Display for ReadbackTimeout {
 
 impl std::error::Error for ReadbackTimeout {}
 
-fn check_health() -> Result<()> {
-    let job = win::Job::new().map_err(|e| format!("Create probe job: {e}"))?;
-    let mut child = Command::new(env::current_exe()?).arg("probe")
+struct Health {
+    result: Result<()>,
+    capacity: Option<win::DiskSpace>,
+}
+
+fn parse_capacity_output(stdout: &[u8]) -> Option<win::DiskSpace> {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("capacity") {
+            continue;
+        }
+        let total = parts.next()?.parse::<u64>().ok()?;
+        let free = parts.next()?.parse::<u64>().ok()?;
+        if total > 0 && free <= total {
+            return Some(win::DiskSpace { total, free });
+        }
+    }
+    None
+}
+
+fn check_health() -> Health {
+    let job = match win::Job::new() {
+        Ok(job) => job,
+        Err(error) => {
+            return Health {
+                result: Err(format!("Create probe job: {error}").into()),
+                capacity: None,
+            };
+        }
+    };
+    let current_exe = match env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return Health {
+                result: Err(format!("Locate probe executable: {error}").into()),
+                capacity: None,
+            };
+        }
+    };
+    let mut child = match Command::new(current_exe)
+        .arg("probe")
         .env("RAMDISK_PROBE_PROGRESS", "1")
-        .creation_flags(win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped())
-        .stderr(Stdio::piped()).spawn().map_err(|e| format!("Start probe: {e}"))?;
+        .env("RAMDISK_PROBE_REPORT", "1")
+        .creation_flags(win::CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return Health {
+                result: Err(format!("Start probe: {error}").into()),
+                capacity: None,
+            };
+        }
+    };
     if let Err(error) = job.assign(&child) {
         let _ = child.kill();
-        return Err(format!("Assign probe job: {error}").into());
+        return Health {
+            result: Err(format!("Assign probe job: {error}").into()),
+            capacity: None,
+        };
     }
     let started = Instant::now();
     let mut readback = false;
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("Check probe status: {e}"))? {
-            if status.success() { return Ok(()); }
-            let output = child.wait_with_output()?;
-            return Err(probe_failure(&status.to_string(), &output.stderr).into());
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = match child.wait_with_output() {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return Health {
+                            result: Err(format!("Read probe output: {error}").into()),
+                            capacity: None,
+                        };
+                    }
+                };
+                let capacity = parse_capacity_output(&output.stdout);
+                if status.success() {
+                    return Health {
+                        result: Ok(()),
+                        capacity,
+                    };
+                }
+                return Health {
+                    result: Err(probe_failure(&status.to_string(), &output.stderr).into()),
+                    capacity,
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Health {
+                    result: Err(format!("Check probe status: {error}").into()),
+                    capacity: None,
+                };
+            }
         }
         let elapsed = started.elapsed();
         if elapsed >= probe_limit(false) && !readback {
@@ -144,8 +236,16 @@ fn check_health() -> Result<()> {
         }
         if elapsed >= probe_limit(readback) {
             let _ = child.kill();
-            if readback { return Err(ReadbackTimeout.into()); }
-            return Err("RAM disk probe timed out after 3 seconds before confirming readback".into());
+            let _ = child.wait();
+            let result = if readback {
+                Err(ReadbackTimeout.into())
+            } else {
+                Err("RAM disk probe timed out after 3 seconds before confirming readback".into())
+            };
+            return Health {
+                result,
+                capacity: None,
+            };
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -279,6 +379,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capacity_tracker_notifies_once_at_90_and_95_until_hysteresis_reset() {
+        let mut tracker = CapacityTracker::default();
+        let space = |percent: u64| win::DiskSpace {
+            total: 1000,
+            free: 1000 - percent * 10,
+        };
+        assert_eq!(tracker.observe(space(89)), None);
+        assert_eq!(tracker.observe(space(90)), Some(90));
+        assert_eq!(tracker.observe(space(92)), None);
+        assert_eq!(tracker.observe(space(95)), Some(95));
+        assert_eq!(tracker.observe(space(99)), None);
+        assert_eq!(tracker.observe(space(86)), None);
+        assert_eq!(tracker.observe(space(84)), None);
+        assert_eq!(tracker.observe(space(90)), Some(90));
+        let mut direct = CapacityTracker::default();
+        assert_eq!(direct.observe(space(96)), Some(95));
+        assert_eq!(direct.observe(win::DiskSpace { total: 0, free: 0 }), None);
+    }
+
+    #[test]
+    fn parses_capacity_report_and_identifies_mbx_redirects() {
+        assert_eq!(
+            parse_capacity_output(b"1\ncapacity 1000 100\n"),
+            Some(win::DiskSpace { total: 1000, free: 100 })
+        );
+        assert_eq!(parse_capacity_output(b"capacity 1000 2000\n"), None);
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        let config = Config {
+            redirect_folders: vec![
+                r"C:\Users\dev\AppData\Local\mbx\targets".into(),
+                r"C:\Users\dev\AppData\Local\mbx\incremental".into(),
+                r"C:\Users\dev\AppData\Local\npm-cache".into(),
+            ],
+            ..Config::default()
+        };
+        assert_eq!(mbx_folders(&config).len(), 2);
+        assert!(mbx_note(&config).contains("MBX"));
+    }
+
+    #[test]
     fn restore_tracking_keeps_partial_folders_and_deduplicates_paths() {
         let first = Config {
             redirect_folders: vec![r"C:\OldCache".into()],
@@ -320,6 +460,156 @@ impl StartupRetry {
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < units.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} {}", units[unit])
+    } else {
+        format!("{value:.1} {}", units[unit])
+    }
+}
+
+fn capacity_summary(space: win::DiskSpace) -> String {
+    format!(
+        "{:.1}% used ({} of {}, {} free)",
+        space.used_percent(),
+        format_bytes(space.used()),
+        format_bytes(space.total),
+        format_bytes(space.free)
+    )
+}
+
+fn memory_summary(memory: win::MemoryStatus) -> String {
+    format!(
+        "{}% in use ({} available of {})",
+        memory.load_percent,
+        format_bytes(memory.available_physical),
+        format_bytes(memory.total_physical)
+    )
+}
+
+fn mbx_folders(config: &Config) -> Vec<String> {
+    let mut folders: Vec<String> = config
+        .redirect_folders
+        .iter()
+        .chain(&config.pending_redirect_restore)
+        .filter(|folder| folder.to_ascii_lowercase().contains("\\mbx\\"))
+        .cloned()
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+fn mbx_note(config: &Config) -> String {
+    let folders = mbx_folders(config);
+    if folders.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "MBX folders are redirected to the RAM disk: {}. MBX can grow its cache beyond the RAM disk limit; lower the MBX cache limit or disable those folder redirects.",
+            folders.join(", ")
+        )
+    }
+}
+
+#[derive(Default)]
+struct CapacityTracker {
+    level: u8,
+}
+
+impl CapacityTracker {
+    fn observe(&mut self, space: win::DiskSpace) -> Option<u8> {
+        if space.total == 0 {
+            return None;
+        }
+        let used = u128::from(space.used()) * 100;
+        let total = u128::from(space.total);
+        let threshold = if used >= total * 95 {
+            95
+        } else if used >= total * 90 {
+            90
+        } else {
+            0
+        };
+        if threshold == 0 && used < total * 85 {
+            self.level = 0;
+        }
+        if threshold > self.level {
+            self.level = threshold;
+            Some(threshold)
+        } else {
+            None
+        }
+    }
+}
+
+fn diagnostic_note(
+    capacity: Option<win::DiskSpace>,
+    memory: Option<win::MemoryStatus>,
+    config: &Config,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(match capacity {
+        Some(space) => format!("Last RAM disk capacity sample: {}", capacity_summary(space)),
+        None => "No RAM disk capacity sample was available before the failure".into(),
+    });
+    if let Some(memory) = memory {
+        lines.push(format!("System memory: {}", memory_summary(memory)));
+    }
+    let mbx = mbx_note(config);
+    if !mbx.is_empty() {
+        lines.push(mbx);
+    }
+    lines.join("\n")
+}
+
+fn notify_capacity(
+    threshold: u8,
+    space: win::DiskSpace,
+    config: &Config,
+    memory: Option<win::MemoryStatus>,
+) {
+    let title = if threshold >= 95 {
+        "RAMDisk - RAM disk almost full"
+    } else {
+        "RAMDisk - RAM disk capacity warning"
+    };
+    let mbx = mbx_note(config);
+    let memory_line = memory
+        .map(|memory| format!("System memory: {}.\n", memory_summary(memory)))
+        .unwrap_or_default();
+    let mbx_line = if mbx.is_empty() {
+        String::new()
+    } else {
+        format!("{mbx}\n")
+    };
+    log(&format!(
+        "Capacity threshold {threshold}% reached: {}; memory: {}; {}",
+        capacity_summary(space),
+        memory
+            .map(memory_summary)
+            .unwrap_or_else(|| "unavailable".into()),
+        mbx.replace('\n', " ")
+    ));
+    win::popup_with_title(
+        title,
+        format!(
+            "RAM disk capacity warning: {}% threshold reached.\nCurrent usage: {}.\n{}{}\nClose applications using the drive or stop RAMDisk to discard its contents before the drive fills and stalls. Details were logged to watchdog.log.",
+            threshold,
+            capacity_summary(space),
+            memory_line,
+            mbx_line
+        ),
+    );
+}
+
 fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let mut retry = StartupRetry::default();
     let started = Instant::now();
@@ -335,6 +625,9 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
     let mut redirects_applied = false;
     let mut last_redirect_log: Option<Instant> = None;
     let mut redirect_notified = false;
+    let mut capacity_tracker = CapacityTracker::default();
+    let mut last_capacity: Option<win::DiskSpace> = None;
+    let mut last_memory: Option<win::MemoryStatus> = None;
     loop {
         match crate::settings::load() {
             Ok(latest) if config.same_except_redirect_folders(&latest) => desired = latest,
@@ -351,7 +644,15 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
             _ => {}
         }
         let health = check_health();
-        if health.is_ok() {
+        let sample = health.capacity;
+        if let Some(space) = sample {
+            last_capacity = Some(space);
+        }
+        if let Ok(memory) = win::memory_status() {
+            last_memory = Some(memory);
+        }
+        match health.result {
+            Ok(()) => {
             if matches!(retry, StartupRetry::Pending) {
                 retry = StartupRetry::Used;
                 log("Startup probe retry passed");
@@ -379,7 +680,10 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
             if !ram && good >= 2 {
                 set_ram_temp(&ram_temp)?;
                 ram = true; notified = false;
-                log(&format!("RAM disk ready: {ram_temp}"));
+                let ready_capacity = sample
+                    .map(|space| format!("; capacity {}", capacity_summary(space)))
+                    .unwrap_or_default();
+                log(&format!("RAM disk ready: {ram_temp}{ready_capacity}"));
             }
             if ram && !*pending_restore && (!redirects_applied || tracked != desired) {
                 let mut attempted = tracked.clone();
@@ -405,18 +709,33 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                     );
                 }
             }
-        } else if let Err(reason) = health {
+            if ram {
+                if let Some(space) = sample {
+                    if let Some(threshold) = capacity_tracker.observe(space) {
+                        notify_capacity(threshold, space, &desired, last_memory);
+                    }
+                }
+            }
+            }
+            Err(reason) => {
             good = 0;
+            let diagnostic = diagnostic_note(last_capacity, last_memory, &desired);
             let notify = !notified && retry.should_notify(
                 reason.is::<ReadbackTimeout>(),
                 win::uptime_ms(),
                 ram || started.elapsed() >= Duration::from_secs(30),
             );
             if matches!(retry, StartupRetry::Pending) {
-                log(&format!("Startup fallback: {reason}; retrying on the next health check"));
+                log(&format!(
+                    "Startup fallback: {reason}; {}; retrying on the next health check",
+                    diagnostic.replace('\n', "; ")
+                ));
             }
             if notify {
-                log(&format!("Fallback reason: {reason}"));
+                log(&format!(
+                    "Fallback reason: {reason}; {}",
+                    diagnostic.replace('\n', "; ")
+                ));
             }
             if ram {
                 restore_original(&ram_temp)?;
@@ -451,7 +770,8 @@ fn monitor(config: &Config, pending_restore: &mut bool) -> Result<()> {
                 let redirect_note = fallback_redirect_error
                     .map(|error| format!("\n\n{error}"))
                     .unwrap_or_default();
-                win::popup(config.fallback_text(&format!("RAM disk unavailable: {reason}\n\nOriginal Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings.{redirect_note}")));
+                win::popup(config.fallback_text(&format!("RAM disk unavailable: {reason}\n\n{diagnostic}\n\nOriginal Windows TEMP/TMP settings were restored where unchanged.\n\nRestart affected apps to inherit the restored settings.{redirect_note}")));
+            }
             }
         }
         thread::sleep(Duration::from_secs(3));

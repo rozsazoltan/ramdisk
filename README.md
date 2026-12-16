@@ -220,6 +220,15 @@ redirect locations and nested redirect folders are rejected. With autostart
 disabled, manual `start` still works; boot and logon triggers are disabled.
 The extra fallback message is appended to fallback notifications.
 
+The user watchdog samples the mounted RAM disk capacity through its isolated probe
+and shows native notifications once when usage first reaches 90% and 95%
+(re-arming after usage drops below 85%). Warning and fallback notifications and
+`watchdog.log` include used/free capacity, system memory pressure, and the
+configured MBX folder redirects when present. On a failed probe, the fallback
+message includes the last capacity sample so you can distinguish a full RAM disk
+from another filesystem stall. RAMDisk does not delete redirected caches
+automatically; stop the RAM disk or close programs using it to discard contents.
+
 ## Commands
 
 ```powershell

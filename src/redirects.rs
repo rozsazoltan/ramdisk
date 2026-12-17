@@ -1056,21 +1056,26 @@ pub fn apply_all(config: &Config) -> Outcome {
     outcome
 }
 
-pub fn restore_all(config: &Config) -> Outcome {
-    let mut outcome = Outcome::default();
-    let mut restored = Vec::new();
+pub fn folders_to_restore(config: &Config) -> Vec<String> {
+    let mut folders = Vec::new();
     for folder in config
         .redirect_folders
         .iter()
         .chain(&config.pending_redirect_restore)
     {
-        if restored
+        if !folders
             .iter()
             .any(|existing: &String| same_redirect_folder(existing, folder))
         {
-            continue;
+            folders.push(folder.clone());
         }
-        restored.push(folder.clone());
+    }
+    folders
+}
+
+pub fn restore_all(config: &Config) -> Outcome {
+    let mut outcome = Outcome::default();
+    for folder in &folders_to_restore(config) {
         outcome.events.push(format!("Restore start: {folder}"));
         let result = (|| -> Result<(bool, bool), String> {
             let source = normalize_redirect_folder(folder)?;
@@ -1558,6 +1563,23 @@ mod tests {
             .join("Default")
             .join("Cache");
         assert!(validate_source(&ok.to_string_lossy(), &config).is_ok());
+    }
+
+    #[test]
+    fn folders_to_restore_deduplicates_active_and_pending_paths() {
+        let config = Config {
+            redirect_folders: vec![r"C:\Cache".into(), r"D:\Active".into()],
+            pending_redirect_restore: vec![r"c:\cache\".into(), r"E:\Removed".into()],
+            ..Config::default()
+        };
+        assert_eq!(
+            folders_to_restore(&config),
+            vec![
+                r"C:\Cache".to_string(),
+                r"D:\Active".to_string(),
+                r"E:\Removed".to_string()
+            ]
+        );
     }
 
     #[test]

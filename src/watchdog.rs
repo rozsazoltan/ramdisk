@@ -353,7 +353,7 @@ pub fn run() -> Result<()> {
     crate::redirect_state::set_pending_from_failures(&mut pending_folders, &redirect_startup.failed_folders);
     if !redirect_startup.is_ok() {
         log(&format!(
-            "Startup folder restore failed: {}; backup preserved; TEMP/TMP stay on SSD until restore completes.",
+            "Startup folder restore failed: {}; TEMP/TMP stay on SSD until restore completes.",
             redirect_startup.errors.join("; ")
         ));
     }
@@ -406,7 +406,7 @@ pub fn run() -> Result<()> {
             String::new()
         } else {
             format!(
-                "\n\nFolder restore failed; backups were preserved. Close programs using the folders and check watchdog.log.\n{}",
+                "\n\nFolder restore failed. Close programs using the folders and check watchdog.log.\n{}",
                 redirect_fallback.errors.join("; ")
             )
         };
@@ -452,7 +452,7 @@ pub(crate) fn restore_on_session_end() {
                 );
                 save_redirect_state(&pending, &restored.errors);
                 log(&format!(
-                    "Session ending: folder restore failed: {}; backup preserved",
+                    "Session ending: folder restore failed: {}",
                     restored.errors.join("; ")
                 ));
             }
@@ -872,7 +872,7 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
                     record_redirect_failures(pending_folders, &out);
                     report_redirect_error(
                         &format!(
-                            "Folder restore failed: {}; TEMP/TMP remain on SSD until restore completes and backup is preserved.",
+                            "Folder restore failed: {}; TEMP/TMP remain on SSD until restore completes.",
                             out.errors.join("; ")
                         ),
                         &mut last_redirect_log,
@@ -972,7 +972,7 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
                     record_redirect_failures(pending_folders, &out);
                     tracked = restore_config;
                     let message = format!(
-                        "Fallback folder restore failed: {}; backup preserved.",
+                        "Fallback folder restore failed: {}.",
                         out.errors.join("; ")
                     );
                     report_redirect_error(&message, &mut last_redirect_log, &mut redirect_notified);

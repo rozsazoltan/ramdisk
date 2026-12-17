@@ -1020,7 +1020,7 @@ impl App {
                 section_title(ui, "Pending folder restore");
                 ui.label(
                     RichText::new(
-                        "Backup folders are preserved and TEMP/TMP remain on the SSD until these restores complete. Close programs using the folders; the watchdog retries automatically.",
+                        "TEMP/TMP remain on the SSD until these folder restores complete. Close programs using the folders; the watchdog retries automatically.",
                     )
                     .size(12.5)
                     .color(WARNING),
@@ -1156,7 +1156,7 @@ impl App {
             section_title(ui, "Redirected folders");
             ui.label(
                 RichText::new(
-                    "Each listed folder is moved aside to a sibling backup and replaced by a directory junction to the RAM disk while RAMDisk is running. The original contents remain on disk and return when the RAM disk stops or falls back.",
+                    "Each listed folder is replaced by a directory junction to the RAM disk while RAMDisk is running. Its existing contents are deleted when the redirect is applied; files created while redirected are volatile and lost when the RAM disk stops or falls back. Restoring a redirect removes the junction and recreates an empty disk folder.",
                 )
                 .size(13.0)
                 .color(MUTED),
@@ -1302,7 +1302,7 @@ impl App {
             section_title(ui, "Important");
             ui.label(
                 RichText::new(
-                    "Original folder contents stay on disk and return when redirection is removed. Changes made while redirected are volatile and are not copied to the original folder. The watchdog retries busy folders; close programs using them to finish. Removing a redirect also deletes its RAM disk target after files are unlocked, reclaiming unused space. MemFs allocates 64 KiB units, so many tiny cache files use much more space than their logical sizes show. System folders and whole user profile folders are refused.",
+                    "Applying a redirect deletes the original folder contents and creates no backup; removing or stopping the redirect recreates an empty folder. Changes made while redirected are volatile and are not copied back to disk. The watchdog retries busy folders; close programs using them to finish. Removing a redirect also deletes its RAM disk target after files are unlocked, reclaiming unused space. MemFs allocates 64 KiB units, so many tiny cache files use much more space than their logical sizes show. System folders and whole user profile folders are refused.",
                 )
                 .size(13.0)
                 .color(MUTED),

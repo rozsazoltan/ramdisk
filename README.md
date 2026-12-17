@@ -2,6 +2,11 @@
 
 ![RAMDisk logo](assets/logo.svg)
 
+> [!WARNING]
+> RAMDisk is still in beta. Its version numbers use UTC CalVer
+> (`YYYY.M.PATCH`), so the version number alone does not mean a release is
+> stable or production-ready.
+
 Experimental Windows application written in Rust with a lightweight egui
 desktop interface and a CLI. It uses Windows Task Scheduler, Win32 APIs and the
 existing WinFsp-MemFs-Extended backend. This is not a new filesystem driver.

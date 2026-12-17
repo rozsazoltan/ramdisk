@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel
+        description: Release channel (prerelease uses -rc.N; stable has no suffix)
         type: choice
         default: prerelease
         options:
           - prerelease
           - stable
       retry_tag:
-        description: Existing CalVer tag (stable or -rc.N) to publish if an earlier upload failed
+        description: Existing CalVer tag (vYYYY.M.PATCH or vYYYY.M.PATCH-rc.N) to publish if an earlier upload failed
         type: string
         required: false
 
@@ -42,8 +42,8 @@ jobs:
           RETRY_TAG: ${{ inputs.retry_tag }}
         run: |
           if ($env:RETRY_TAG) {
-            if ($env:RETRY_TAG -cnotmatch '^v[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
-              throw 'Retry requires a canonical CalVer tag.'
+            if ($env:RETRY_TAG -cnotmatch '^v20[0-9]{2}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
+              throw 'Retry requires a canonical CalVer tag (vYYYY.M.PATCH or vYYYY.M.PATCH-rc.N).'
             }
             $commit = git rev-list -n 1 "refs/tags/$env:RETRY_TAG"
             if ($LASTEXITCODE -ne 0 -or -not $commit) { throw 'Retry tag was not found.' }
@@ -59,8 +59,16 @@ jobs:
           } else {
             throw 'Unknown release channel.'
           }
-          if ($version -isnot [string] -or $version -cnotmatch '^[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
+          if ($version -isnot [string] -or $version -cnotmatch '^20[0-9]{2}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?$') {
             throw 'CalVer script did not return exactly one release version.'
+          }
+          if (-not $env:RETRY_TAG) {
+            if ($env:CHANNEL -eq 'prerelease' -and $version -cnotmatch '-rc\.[1-9][0-9]*$') {
+              throw 'Prerelease versions must use the -rc.N suffix.'
+            }
+            if ($env:CHANNEL -eq 'stable' -and $version -cmatch '-rc\.') {
+              throw 'Stable versions must not use the -rc.N suffix.'
+            }
           }
           "version=$version" >> $env:GITHUB_OUTPUT
           $isPrerelease = if ($version -cmatch '-rc\.[1-9][0-9]*$') { 'true' } else { 'false' }

@@ -292,8 +292,10 @@ Install/start/stop/uninstall require elevation. Use the same Windows account
 for install and uninstall; the saved settings belong to that account.
 
 The user watchdog shows a RAMDisk icon in the Windows notification area.
-Right-click for **Start** (or **Repair** if tasks or runtime need repair),
-**Stop**, and **Open Window**. Only Open Window launches the GUI.
+Hovering shows the current RAM disk usage and maximum capacity. Left-click
+opens the GUI or focuses the existing window. Right-click for **Start** (or
+**Repair** if tasks or runtime need repair), **Stop**, and **Open Window**.
+Only left-click or Open Window launches the GUI.
 RAMDisk allows one GUI window per interactive session: launching it again or
 choosing Open Window restores and focuses the existing window instead of
 opening another one. Stop asks for confirmation. The icon stays available

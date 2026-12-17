@@ -1,8 +1,12 @@
 use ramdisk::config::{same_redirect_folder, Config};
 use crate::windows::{self as win, Result};
-use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::{fs::MetadataExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::{fs::MetadataExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+static SESSION_EXIT: AtomicBool = AtomicBool::new(false);
+static SESSION_CANCELED: AtomicBool = AtomicBool::new(false);
+static REDIRECT_LOCK: Mutex<()> = Mutex::new(());
 fn local_dir() -> Result<PathBuf> { Ok(PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)) }
 fn ssd_temp() -> Result<PathBuf> { let path = local_dir()?.join("Temp"); fs::create_dir_all(&path)?; Ok(path) }
 fn append_log_in(dir: &Path, message: &str) {
@@ -64,6 +68,10 @@ pub fn restore_with(ram_temp: &str) -> Result<()> {
 pub fn restore() -> Result<()> {
     let config = crate::settings::load()?;
     restore_with(&config.temp_dir())?;
+    let restore_folders = crate::redirects::folders_to_restore(&config);
+    if !restore_folders.is_empty() {
+        save_redirect_state(&restore_folders, &[]);
+    }
     let restored = crate::redirects::restore_all(&config);
     for event in &restored.events {
         log(event);
@@ -407,6 +415,69 @@ pub fn run() -> Result<()> {
     }
     result
 }
+fn redirect_lock() -> MutexGuard<'static, ()> {
+    REDIRECT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_unless_session_ending() -> Option<MutexGuard<'static, ()>> {
+    let guard = redirect_lock();
+    if SESSION_ENDING.load(Ordering::Acquire) {
+        None
+    } else {
+        Some(guard)
+    }
+}
+
+pub(crate) fn restore_on_session_end() {
+    if SESSION_ENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    SESSION_CANCELED.store(false, Ordering::Release);
+    let _guard = redirect_lock();
+    log("Session ending: restoring folder redirects and TEMP/TMP");
+    match crate::settings::load() {
+        Ok(config) => {
+            let restored = crate::redirects::restore_all(&config);
+            log_redirect_events(&restored);
+            if restored.is_ok() {
+                save_redirect_state(&[], &[]);
+                log("Session ending: folder redirects restored");
+            } else {
+                let mut pending = Vec::new();
+                crate::redirect_state::set_pending_from_failures(
+                    &mut pending,
+                    &restored.failed_folders,
+                );
+                save_redirect_state(&pending, &restored.errors);
+                log(&format!(
+                    "Session ending: folder restore failed: {}; backup preserved",
+                    restored.errors.join("; ")
+                ));
+            }
+            match restore_original(&config.temp_dir()) {
+                Ok(true) => log("Session ending: original Windows TEMP/TMP settings restored"),
+                Ok(false) => log("Session ending: no TEMP/TMP snapshot to restore"),
+                Err(error) => log(&format!("Session ending: TEMP/TMP restore failed: {error}")),
+            }
+        }
+        Err(error) => log(&format!("Session ending: cannot load config: {error}")),
+    }
+}
+
+pub(crate) fn finish_session_end() {
+    SESSION_EXIT.store(true, Ordering::Release);
+}
+
+pub(crate) fn cancel_session_end() {
+    if SESSION_ENDING.swap(false, Ordering::AcqRel) {
+        SESSION_EXIT.store(false, Ordering::Release);
+        SESSION_CANCELED.store(true, Ordering::Release);
+        log("Session ending cancelled; reapplying RAM disk state");
+    }
+}
+
 fn save_redirect_state(pending_folders: &[String], errors: &[String]) {
     if let Err(error) = crate::redirect_state::save_current(pending_folders, errors) {
         log(&format!("Cannot save redirect restore state: {error}"));
@@ -724,6 +795,35 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
     let mut last_capacity: Option<win::DiskSpace> = None;
     let mut last_memory: Option<win::MemoryStatus> = None;
     loop {
+        while SESSION_ENDING.load(Ordering::Acquire) {
+            if SESSION_EXIT.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if SESSION_CANCELED.swap(false, Ordering::AcqRel) {
+            let _guard = redirect_lock();
+            if let Some(state) = crate::redirect_state::current_user_path()
+                .and_then(|path| crate::redirect_state::load_path(&path))
+            {
+                *pending_folders = state.pending_redirect_restore;
+            } else {
+                pending_folders.clear();
+            }
+            *pending_restore = !pending_folders.is_empty();
+            tracked = if *pending_restore {
+                desired.clone()
+            } else {
+                clear_redirect_tracking(&desired)
+            };
+            ram = false;
+            redirects_applied = false;
+            redirect_notified = false;
+            notified = false;
+            good = 0;
+            retry = StartupRetry::default();
+            log("Session end cancelled; reapplying RAM disk state");
+        }
         match crate::settings::load() {
             Ok(latest) if config.same_except_redirect_folders(&latest) => desired = latest,
             Ok(latest) if latest != desired => report_redirect_error(
@@ -748,6 +848,7 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
         }
         match health.result {
             Ok(()) => {
+            let Some(_guard) = lock_unless_session_ending() else { continue; };
             if matches!(retry, StartupRetry::Pending) {
                 retry = StartupRetry::Used;
                 log("Startup probe retry passed");
@@ -824,6 +925,7 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
             }
             }
             Err(reason) => {
+            let Some(_guard) = lock_unless_session_ending() else { continue; };
             good = 0;
             let diagnostic = diagnostic_note(last_capacity, last_memory, &desired);
             let notify = !notified && retry.should_notify(
@@ -887,6 +989,11 @@ fn monitor(config: &Config, pending_restore: &mut bool, pending_folders: &mut Ve
             }
             }
         }
-        thread::sleep(Duration::from_secs(3));
+        for _ in 0..30 {
+            if SESSION_ENDING.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 }

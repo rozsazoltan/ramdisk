@@ -242,6 +242,14 @@ pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
     if Path::new(&root).try_exists()? {
         return Err(format!("{root} is still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive.").into());
     }
+    let restore_folders = crate::redirects::folders_to_restore(config);
+    if !restore_folders.is_empty() {
+        let mut pending_config = config.clone();
+        pending_config.pending_redirect_restore = restore_folders.clone();
+        if let Err(error) = crate::settings::save(&pending_config) {
+            crate::watchdog::log(&format!("Cannot persist pending restore state: {error}"));
+        }
+    }
     let restored = crate::redirects::restore_all(config);
     for event in &restored.events {
         crate::watchdog::log(event);
@@ -265,7 +273,7 @@ pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
         }
         return Err(restored.describe_restore().into());
     }
-    if !config.pending_redirect_restore.is_empty() {
+    if !restore_folders.is_empty() {
         let mut updated = config.clone();
         updated.pending_redirect_restore.clear();
         crate::settings::save(&updated)?;

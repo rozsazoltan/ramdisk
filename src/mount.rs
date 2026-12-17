@@ -17,6 +17,25 @@ pub fn run(sid: &str) -> Result<()> {
     let config = crate::settings::load()?;
     let root = config.root();
     if Path::new(&root).try_exists()? { return Err(format!("{root} is already mounted; refusing to replace it").into()); }
+    let restore_folders = crate::redirects::folders_to_restore(&config);
+    if !restore_folders.is_empty() {
+        let mut pending_config = config.clone();
+        pending_config.pending_redirect_restore = restore_folders.clone();
+        if let Err(error) = pending_config.validate() {
+            let message = format!("Cannot validate pending restore state: {error}");
+            crate::watchdog::log_for_sid(sid, &message);
+            return Err(message.into());
+        }
+        if let Err(error) = crate::settings::save(&pending_config) {
+            let message = format!("Cannot persist pending restore state: {error}");
+            crate::watchdog::log_for_sid(sid, &message);
+            return Err(message.into());
+        }
+        crate::watchdog::log_for_sid(
+            sid,
+            &format!("Folder restore pending: {} folder(s)", restore_folders.len()),
+        );
+    }
     let restore = crate::redirects::restore_all(&config);
     for event in &restore.events {
         crate::watchdog::log_for_sid(sid, event);
@@ -46,7 +65,7 @@ pub fn run(sid: &str) -> Result<()> {
         crate::watchdog::log_for_sid(sid, &error);
         return Err(error.into());
     }
-    if !config.pending_redirect_restore.is_empty() {
+    if !restore_folders.is_empty() {
         let mut updated = config.clone();
         updated.pending_redirect_restore.clear();
         crate::settings::save(&updated)?;

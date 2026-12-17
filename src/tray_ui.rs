@@ -25,6 +25,8 @@ use windows_sys::Win32::{
 };
 
 const CALLBACK: u32 = WM_USER + 1;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
 const ID_START: usize = 1;
 const ID_STOP: usize = 2;
 const ID_OPEN: usize = 3;
@@ -135,6 +137,19 @@ unsafe extern "system" fn window_proc(
     }
     match message {
         CALLBACK if lparam as u32 == WM_RBUTTONUP => show_menu(hwnd),
+        WM_QUERYENDSESSION => {
+            crate::watchdog::restore_on_session_end();
+            1
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                crate::watchdog::restore_on_session_end();
+                crate::watchdog::finish_session_end();
+            } else {
+                crate::watchdog::cancel_session_end();
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0

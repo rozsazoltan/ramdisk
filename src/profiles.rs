@@ -61,23 +61,6 @@ fn candidates(
             path: root.join("npm-cache"),
             mbx: false,
         });
-
-        let helium = root
-            .join("imput")
-            .join("Helium")
-            .join("User Data")
-            .join("Default");
-        for (label, folder) in [
-            ("Helium Cache", "Cache"),
-            ("Helium Code Cache", "Code Cache"),
-            ("Helium GPUCache", "GPUCache"),
-        ] {
-            candidates.push(Candidate {
-                label,
-                path: helium.join(folder),
-                mbx: false,
-            });
-        }
     }
 
     if let Some(root) = user_profile {
@@ -106,7 +89,6 @@ fn candidates(
         (
             local_app_data,
             &[
-                ("Helium ShaderCache", r"imput\Helium\User Data\ShaderCache"),
                 ("NVIDIA DXCache", r"NVIDIA\DXCache"),
                 ("NVIDIA GLCache", r"NVIDIA\GLCache"),
                 ("DirectX Shader Cache", "D3DSCache"),
@@ -389,12 +371,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires all 25 cache folders, including active RAM disk redirects"]
+    #[ignore = "requires all 21 cache folders, including active RAM disk redirects"]
     fn live_scan_lists_active_redirected_profiles() {
         let config = crate::settings::load().unwrap();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || scan(tx, config));
-        let pending: Vec<_> = rx.into_iter().take(25).collect();
+        let pending: Vec<_> = rx.into_iter().take(21).collect();
         for profile in &pending {
             assert_eq!(profile.size, "Calculating...");
         }
@@ -402,7 +384,7 @@ mod tests {
             .iter()
             .map(|profile| profile.path.to_ascii_lowercase())
             .collect();
-        assert_eq!(paths.len(), 25);
+        assert_eq!(paths.len(), 21);
         worker.join().unwrap();
     }
 
@@ -413,31 +395,23 @@ mod tests {
         let roaming = Path::new("C:\\Users\\test\\AppData\\Roaming");
         let candidates = candidates(Some(local), Some(user), Some(roaming));
 
-        assert_eq!(candidates.len(), 25);
+        assert_eq!(candidates.len(), 21);
         let paths: std::collections::BTreeSet<_> = candidates.iter().map(|c| &c.path).collect();
-        assert_eq!(paths.len(), 25);
-        assert!(paths.contains(&local.join(r"imput\Helium\User Data\ShaderCache")));
+        assert_eq!(paths.len(), 21);
+        assert!(!paths.iter().any(|path| path.to_string_lossy().contains("Helium")));
         assert!(paths.contains(&user.join(r"AppData\LocalLow\NVIDIA\DXCache")));
         assert!(paths.contains(&roaming.join(r"messenger-next\EBWebView\GPUPersistentCache")));
         assert_eq!(candidates[0].path, local.join("mbx").join("targets"));
         assert_eq!(candidates[1].path, local.join("mbx").join("incremental"));
         assert!(candidates[0].mbx && candidates[1].mbx);
         assert_eq!(candidates[2].path, local.join("npm-cache"));
-        let helium = local
-            .join("imput")
-            .join("Helium")
-            .join("User Data")
-            .join("Default");
-        assert_eq!(candidates[3].path, helium.join("Cache"));
-        assert_eq!(candidates[4].path, helium.join("Code Cache"));
-        assert_eq!(candidates[5].path, helium.join("GPUCache"));
         assert!(candidates[2..6].iter().all(|candidate| !candidate.mbx));
         assert_eq!(
-            candidates[6].path,
+            candidates[3].path,
             user.join(".cache").join("opencode").join("npm")
         );
-        assert_eq!(candidates[7].path, roaming.join("Code").join("Cache"));
-        assert_eq!(candidates[8].path, roaming.join("Code").join("CachedData"));
+        assert_eq!(candidates[4].path, roaming.join("Code").join("Cache"));
+        assert_eq!(candidates[5].path, roaming.join("Code").join("CachedData"));
     }
 
     #[test]

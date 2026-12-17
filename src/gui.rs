@@ -43,6 +43,13 @@ enum Page {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserSetup {
+    Hidden,
+    Firefox,
+    Chromium,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
     Info,
     Success,
@@ -181,6 +188,8 @@ pub struct App {
     job: Option<PendingJob>,
     profiles: Vec<crate::profiles::Profile>,
     profiles_rx: Option<Receiver<crate::profiles::Profile>>,
+    browser_setup: BrowserSetup,
+    browser_states: Vec<crate::browser_cache::BrowserState>,
     update_check: UpdateCheck,
     update_attempts: u8,
     update_rx: Option<Receiver<std::result::Result<Option<String>, String>>>,
@@ -196,6 +205,7 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let saved = settings::load().unwrap_or_else(|_| Config::default());
+        let browser_states = crate::browser_cache::states(&saved).unwrap_or_default();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             page: Page::Overview,
@@ -222,6 +232,8 @@ impl App {
             job: None,
             profiles: Vec::new(),
             profiles_rx: None,
+            browser_setup: BrowserSetup::Hidden,
+            browser_states,
             update_check: UpdateCheck::Checking,
             update_attempts: 0,
             update_rx: None,
@@ -645,7 +657,12 @@ impl App {
                 self.notice = Some(Notice::error(format!("Could not read settings: {error}")));
             }
         }
+        self.refresh_browser_states();
         self.refresh_async();
+    }
+
+    fn refresh_browser_states(&mut self) {
+        self.browser_states = crate::browser_cache::states(&self.saved).unwrap_or_default();
     }
 
     fn dependencies_ready(&self) -> bool {
@@ -1298,6 +1315,8 @@ impl App {
             }
         });
         ui.add_space(14.0);
+        self.browser_cache_setup(ui);
+        ui.add_space(14.0);
         card(ui, |ui| {
             section_title(ui, "Important");
             ui.label(
@@ -1384,6 +1403,212 @@ impl App {
         } else if discard_clicked {
             self.draft = self.saved.clone();
             self.notice = None;
+        }
+    }
+
+    fn browser_cache_setup(&mut self, ui: &mut egui::Ui) {
+        let mut toggle_firefox = false;
+        let mut toggle_chromium = false;
+        let mut apply_policies = false;
+        let mut reset_policies = false;
+        let setup = self.browser_setup;
+        let states = self.browser_states.clone();
+        let cache_root = crate::browser_cache::cache_root(&self.saved);
+        let mounted = self.mounted;
+        card(ui, |ui| {
+            section_title(ui, "Browser cache setup");
+            ui.label(
+                RichText::new(
+                    "Configure browsers to keep their caches on the RAM disk without redirecting their profile folders.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, true, "Firefox / Tor guide").clicked() {
+                    toggle_firefox = true;
+                }
+                if secondary_button(ui, true, "Chromium registry policies").clicked() {
+                    toggle_chromium = true;
+                }
+            });
+            match setup {
+                BrowserSetup::Hidden => {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Choose a browser family to show its manual guide or registry setup.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+                BrowserSetup::Firefox => {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Firefox-based browsers (Firefox, Tor): open about:config once and set:",
+                        )
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                    );
+                    egui::Frame::new()
+                        .fill(INPUT)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("about:config").monospace().size(12.5).color(ACCENT));
+                            for line in crate::browser_cache::FIREFOX_ABOUT_CONFIG {
+                                ui.label(RichText::new(line).monospace().size(12.5).color(TEXT));
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(crate::browser_cache::FIREFOX_TOR_NOTE)
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+                BrowserSetup::Chromium => {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Chromium-based browsers: HKCU registry policies write caches under {cache_root}. Apply or reset the values below."
+                        ))
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                    if states.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Cannot read the current Chromium policy state.")
+                                .size(12.0)
+                                .color(ERROR),
+                        );
+                    }
+                    for state in &states {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(INPUT)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(state.name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(TEXT),
+                                    );
+                                    let (status, color) = if state.is_configured() {
+                                        ("Configured", SUCCESS)
+                                    } else if state.is_default() {
+                                        ("Default", MUTED)
+                                    } else {
+                                        ("Custom", WARNING)
+                                    };
+                                    ui.label(RichText::new(status).size(11.5).color(color));
+                                });
+                                ui.label(
+                                    RichText::new(format!("HKCU\\{}", state.policy_key))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(MUTED),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "DiskCacheDir = {}",
+                                        state.expected_dir
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "DiskCacheSize = {} (256 MB)",
+                                        crate::browser_cache::DISK_CACHE_SIZE_BYTES
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT),
+                                );
+                                if !state.is_configured() && !state.is_default() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Current: {:?} / {:?}",
+                                            state.disk_cache_dir, state.disk_cache_size
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(WARNING),
+                                    );
+                                }
+                            });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, true, "Apply Chromium policies").clicked() {
+                            apply_policies = true;
+                        }
+                        if secondary_button(ui, true, "Reset to defaults").clicked() {
+                            reset_policies = true;
+                        }
+                    });
+                    if !mounted {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "RAM disk is not mounted; cache folders will not be created until the drive exists.",
+                            )
+                            .size(11.5)
+                            .color(WARNING),
+                        );
+                    }
+                }
+            }
+        });
+        if toggle_firefox {
+            self.browser_setup = if self.browser_setup == BrowserSetup::Firefox {
+                BrowserSetup::Hidden
+            } else {
+                BrowserSetup::Firefox
+            };
+        }
+        if toggle_chromium {
+            self.browser_setup = if self.browser_setup == BrowserSetup::Chromium {
+                BrowserSetup::Hidden
+            } else {
+                BrowserSetup::Chromium
+            };
+        }
+        if apply_policies {
+            self.notice = Some(match crate::browser_cache::apply_chromium_policies(&self.saved) {
+                Ok(result) if result.mounted => Notice::success(format!(
+                    "Chromium policies applied for {} browsers; cache folders created under {cache_root}.",
+                    result.browsers
+                )),
+                Ok(result) => Notice::success(format!(
+                    "Chromium policies applied for {} browsers. RAM disk is not mounted, so cache folders were not created yet.",
+                    result.browsers
+                )),
+                Err(error) => Notice::error(error),
+            });
+            self.refresh_browser_states();
+        }
+        if reset_policies {
+            self.notice = Some(match crate::browser_cache::reset_chromium_policies() {
+                Ok(result) => Notice::success(format!(
+                    "Chromium policy values reset to defaults ({} values removed across {} browsers).",
+                    result.values_removed, result.browsers
+                )),
+                Err(error) => Notice::error(error),
+            });
+            self.refresh_browser_states();
         }
     }
 

@@ -175,13 +175,27 @@ unreadable heartbeat, crash, shutdown or task replacement may leave no row.
 Open **Folders** to select detected cache folders or use **Add folder...**
 for a custom path. RAMDisk looks for MBX targets and incremental data,
 OpenCode's npm cache, npm-cache, uv, NVIDIA and DirectX shader caches.
-It also detects Cache, Code Cache and GPUCache for Helium, OpenCode Desktop,
-Messenger Next and VS Code, plus Helium and OpenCode Desktop ShaderCache,
+It also detects Cache, Code Cache and GPUCache for OpenCode Desktop,
+Messenger Next and VS Code, plus OpenCode Desktop ShaderCache,
 Messenger Next GPUPersistentCache and VS Code CachedData.
 Detection does not enable redirects. Selected profiles stay listed while
 redirected; their sizes are measured in the RAM disk target. Sizes are estimates, not limits on future
 writes. MBX builds can fill the RAM disk and may need to rebuild lost artifacts.
 Keep MBX targets on disk if you need the resulting binaries after shutdown.
+
+Browser caches are configured in **Browser cache setup** instead of redirecting
+browser profile folders. For Firefox-based browsers (Firefox, Tor), open
+`about:config` once and set `browser.cache.disk.enable = false`,
+`browser.cache.memory.enable = true`, and
+`browser.cache.memory.capacity = 262144`. Tor Browser normally defaults to a
+memory-only cache with `browser.cache.memory.capacity = -1`; verify it there.
+For Chromium-based browsers (Chrome, Brave, Edge, Helium, Chromium), the app can
+write `DiskCacheDir` (`R:\Apps\<Browser>\Cache`, or the configured drive) and
+`DiskCacheSize` (`268435456`, 256 MB) policies under
+`HKCU\Software\Policies\<browser>`. It creates the cache folders when the RAM
+disk is mounted and offers a reset that removes these two values to return to
+browser defaults. Helium browser caches are no longer offered as folder
+redirect profiles.
 
 Close applications using the selected folders, then choose **Save & apply**.
 When only the folder selection changes, the running watchdog applies it

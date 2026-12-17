@@ -27,6 +27,8 @@ mod redirect_state;
 #[cfg(windows)]
 mod profiles;
 #[cfg(windows)]
+mod browser_cache;
+#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod tray;

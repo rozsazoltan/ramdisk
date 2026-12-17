@@ -10,16 +10,17 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+            NOTIFYICONDATAW,
         },
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
             DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW,
-            PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-            SetForegroundWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-            IMAGE_ICON, LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-            TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-            WS_OVERLAPPED,
+            PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+            SetTimer, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, IMAGE_ICON,
+            LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TPM_RETURNCMD, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER,
+            WNDCLASSW, WS_OVERLAPPED,
         },
     },
 };
@@ -30,6 +31,8 @@ const WM_ENDSESSION: u32 = 0x0016;
 const ID_START: usize = 1;
 const ID_STOP: usize = 2;
 const ID_OPEN: usize = 3;
+const TIMER_TIP: usize = 1;
+const TIP_REFRESH_MS: u32 = 2000;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_DATA: AtomicPtr<NOTIFYICONDATAW> = AtomicPtr::new(ptr::null_mut());
 
@@ -94,9 +97,7 @@ pub fn run() -> windows::Result<()> {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = CALLBACK;
         data.hIcon = icon;
-        let tip = wide("RAMDisk");
-        let len = tip.len().min(data.szTip.len());
-        data.szTip[..len].copy_from_slice(&tip[..len]);
+        fill_tip(&mut data);
         if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             DestroyWindow(hwnd);
             DestroyIcon(icon);
@@ -108,6 +109,7 @@ pub fn run() -> windows::Result<()> {
             Ordering::Relaxed,
         );
         TRAY_DATA.store(&mut data, Ordering::Relaxed);
+        SetTimer(hwnd, TIMER_TIP, TIP_REFRESH_MS, None);
         let mut msg: MSG = mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -131,11 +133,20 @@ unsafe extern "system" fn window_proc(
     if message == TASKBAR_CREATED.load(Ordering::Relaxed) {
         let data = TRAY_DATA.load(Ordering::Relaxed);
         if !data.is_null() {
+            fill_tip(&mut *data);
             Shell_NotifyIconW(NIM_ADD, &*data);
         }
         return 0;
     }
     match message {
+        WM_TIMER if wparam == TIMER_TIP => {
+            refresh_tip();
+            0
+        }
+        CALLBACK if lparam as u32 == WM_LBUTTONUP => {
+            tray::dispatch(tray::Action::Open);
+            0
+        }
         CALLBACK if lparam as u32 == WM_RBUTTONUP => show_menu(hwnd),
         WM_QUERYENDSESSION => {
             crate::watchdog::restore_on_session_end();
@@ -176,6 +187,13 @@ unsafe fn show_menu(hwnd: HWND) -> LRESULT {
             MF_STRING | MF_GRAYED
         }
     };
+    AppendMenuW(
+        menu,
+        MF_STRING | MF_GRAYED,
+        0,
+        wide(&tray::tooltip()).as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, enabled(action), ID_START, wide(label).as_ptr());
     AppendMenuW(
         menu,
@@ -212,6 +230,23 @@ unsafe fn show_menu(hwnd: HWND) -> LRESULT {
         _ => {}
     }
     0
+}
+
+unsafe fn fill_tip(data: &mut NOTIFYICONDATAW) {
+    let tip = wide(&tray::tooltip());
+    data.szTip.fill(0);
+    let len = tip.len().min(data.szTip.len());
+    data.szTip[..len].copy_from_slice(&tip[..len]);
+}
+
+unsafe fn refresh_tip() {
+    let data = TRAY_DATA.load(Ordering::Relaxed);
+    if data.is_null() {
+        return;
+    }
+    let data = &mut *data;
+    fill_tip(data);
+    Shell_NotifyIconW(NIM_MODIFY, data);
 }
 
 fn wide(text: &str) -> Vec<u16> {

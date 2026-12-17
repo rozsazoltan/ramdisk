@@ -46,6 +46,38 @@ fn inspect(config: &ramdisk::config::Config) -> win::Result<State> {
     })
 }
 
+fn usage_text(used: Option<u64>, total: u64) -> String {
+    match used {
+        Some(used) => format!(
+            "RAMDisk — Cache: {} / {}",
+            crate::watchdog::format_bytes(used),
+            crate::watchdog::format_bytes(total)
+        ),
+        None => format!(
+            "RAMDisk — Cache: stopped / {}",
+            crate::watchdog::format_bytes(total)
+        ),
+    }
+}
+
+pub fn tooltip() -> String {
+    let Ok(config) = settings::load() else {
+        return "RAMDisk".into();
+    };
+    let max = u64::from(config.ram_gib) * 1024 * 1024 * 1024;
+    let running = Path::new(&config.root()).try_exists().unwrap_or(false);
+    if !running {
+        return usage_text(None, max);
+    }
+    match win::disk_space(&config.root()) {
+        Ok(space) => usage_text(Some(space.used()), space.total),
+        Err(_) => format!(
+            "RAMDisk — Cache: unavailable / {}",
+            crate::watchdog::format_bytes(max)
+        ),
+    }
+}
+
 pub fn state() -> State {
     let mut state = settings::load()
         .and_then(|config| inspect(&config))
@@ -143,6 +175,18 @@ mod tests {
             }
         }
         panic!("No tray window in test process");
+    }
+
+    #[test]
+    fn tooltip_shows_cache_usage_and_maximum() {
+        assert_eq!(
+            usage_text(Some(1024 * 1024 * 1024), 16 * 1024 * 1024 * 1024),
+            "RAMDisk — Cache: 1.0 GiB / 16.0 GiB"
+        );
+        assert_eq!(
+            usage_text(None, 16 * 1024 * 1024 * 1024),
+            "RAMDisk — Cache: stopped / 16.0 GiB"
+        );
     }
 
     #[test]

@@ -226,22 +226,18 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
-    win::require_admin()?;
-    win::require_user()?;
-    // Stop the watchdog first so it cannot overwrite the explicit restore.
-    remove_task(UPDATE_TASK)?;
-    remove_task(WATCH_TASK)?;
-    watchdog::restore_with(&config.temp_dir())?;
-    remove_task(MOUNT_TASK)?;
-    let root = config.root();
+fn wait_for_unmount(root: &str) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(10);
-    while Path::new(&root).try_exists()? && Instant::now() < until {
-        thread::sleep(Duration::from_millis(250));
+    while Path::new(root).try_exists()? && Instant::now() < until {
+        thread::sleep(Duration::from_millis(50));
     }
-    if Path::new(&root).try_exists()? {
+    if Path::new(root).try_exists()? {
         return Err(format!("{root} is still mounted. Stop any previous memefs instance manually; do not terminate an unrelated drive.").into());
     }
+    Ok(())
+}
+
+fn restore_folders_after_stop(config: &Config) -> Result<()> {
     let restore_folders = crate::redirects::folders_to_restore(config);
     if !restore_folders.is_empty() {
         let mut pending_config = config.clone();
@@ -280,6 +276,39 @@ pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
     }
     if let Err(error) = crate::redirect_state::save_current(&[], &[]) {
         crate::watchdog::log(&format!("Cannot save redirect restore state: {error}"));
+    }
+    Ok(())
+}
+
+pub fn stop_and_remove_restoring(config: &Config) -> Result<()> {
+    win::require_admin()?;
+    win::require_user()?;
+    // Stop the watchdog first so it cannot overwrite the explicit restore.
+    remove_task(UPDATE_TASK)?;
+    remove_task(WATCH_TASK)?;
+    watchdog::restore_with(&config.temp_dir())?;
+    remove_task(MOUNT_TASK)?;
+    wait_for_unmount(&config.root())?;
+    restore_folders_after_stop(config)
+}
+
+pub fn stop_for_update(config: &Config) -> Result<()> {
+    win::require_admin()?;
+    win::require_user()?;
+    let _ = sch(&["/Change", "/TN", WATCH_TASK, "/DISABLE"]);
+    task_end(WATCH_TASK);
+    watchdog::restore_with(&config.temp_dir())?;
+    let _ = sch(&["/Change", "/TN", MOUNT_TASK, "/DISABLE"]);
+    task_end(MOUNT_TASK);
+    wait_for_unmount(&config.root())?;
+    restore_folders_after_stop(config)
+}
+
+pub fn resume_tasks_after_update(was_mounted: bool) -> Result<()> {
+    let _ = sch(&["/Change", "/TN", WATCH_TASK, "/ENABLE"]);
+    let _ = sch(&["/Change", "/TN", MOUNT_TASK, "/ENABLE"]);
+    if was_mounted {
+        start()?;
     }
     Ok(())
 }

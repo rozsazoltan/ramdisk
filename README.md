@@ -34,12 +34,13 @@ A scheduled daily task also checks once per UTC day without launching the app an
 stages a newer release for installation before the RAM disk service mounts on its
 next start; automatic updates do not interrupt an active RAM disk.
 
-The **Update now** action in the app confirms the update, prepares the verified
-release, closes the app window, safely stops tasks, installs the new controller
-and protected runtime files, recreates tasks, restarts them if they were running,
-and reopens the app. The active RAM disk is stopped during this update; files
-stored only on the drive are lost. The previous version files are backed up
-under `%ProgramData%\RAMDisk\update` so a failed replacement can be rolled back.
+The **Update now** action in the app confirms the update, locks the app behind a
+progress dialog, prepares the verified release, safely stops tasks, installs the
+new controller and protected runtime files, preserves existing tasks while
+restarting them if they were running, and reopens the app. The active RAM disk is
+stopped during this update; files stored only on the drive are lost. The previous
+version files are backed up under `%ProgramData%\RAMDisk\update` so a failed
+replacement can be rolled back.
 Updates require future GitHub releases to publish `ramdisk-windows-x64.exe` and
 its `.sha256` asset alongside the setup installer. The update executable and
 installer are not code-signed; the release checksum verifies file integrity, not

@@ -21,12 +21,109 @@ const ASSET_SHA256: &str = "ramdisk-windows-x64.exe.sha256";
 const PENDING_EXE: &str = "ramdisk-pending.exe";
 const PENDING_META: &str = "pending.json";
 const STATE_FILE: &str = "update-state.json";
+const PROGRESS_FILE: &str = "progress.json";
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/rozsazoltan/ramdisk/releases?per_page=20";
 const DOWNLOAD_HOST: &str = "github.com";
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SHA_BYTES: usize = 4096;
 const MAX_EXE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    Preparing,
+    Downloading,
+    Verifying,
+    Stopping,
+    Restoring,
+    BackingUp,
+    Installing,
+    Restarting,
+    Complete,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub schema: u32,
+    pub request_id: String,
+    pub version: String,
+    pub phase: UpdatePhase,
+    pub percent: u8,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+struct ProgressWriter {
+    path: Option<PathBuf>,
+    request_id: String,
+    version: String,
+}
+
+impl ProgressWriter {
+    fn new(request_id: Option<&str>, version: &str) -> Result<Self> {
+        let Some(request_id) = request_id.filter(|id| !id.is_empty()) else {
+            return Ok(Self {
+                path: None,
+                request_id: String::new(),
+                version: version.to_string(),
+            });
+        };
+        let dir = update_dir_write()?;
+        Ok(Self {
+            path: Some(dir.join(PROGRESS_FILE)),
+            request_id: request_id.to_string(),
+            version: version.to_string(),
+        })
+    }
+
+    fn write(&mut self, phase: UpdatePhase, percent: u8, message: &str, error: Option<&str>) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let progress = UpdateProgress {
+            schema: 1,
+            request_id: self.request_id.clone(),
+            version: self.version.clone(),
+            phase,
+            percent: percent.min(100),
+            message: message.to_string(),
+            error: error.map(str::to_string),
+        };
+        let json = serde_json::to_vec(&progress)
+            .map_err(|error| format!("Serialize update progress: {error}"))?;
+        let temporary = path.with_extension("json.tmp");
+        if fs::write(&temporary, &json).is_ok() && fs::rename(&temporary, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&temporary);
+        fs::write(path, json)
+            .map_err(|error| format!("Write update progress: {error}").into())
+    }
+
+    fn set(&mut self, phase: UpdatePhase, percent: u8, message: &str) -> Result<()> {
+        self.write(phase, percent, message, None)
+    }
+
+    fn fail(&mut self, error: &str) {
+        let _ = self.write(UpdatePhase::Failed, 100, "Update failed.", Some(error));
+    }
+}
+
+pub fn read_progress(request_id: &str) -> Option<UpdateProgress> {
+    let text = fs::read_to_string(update_dir_read().ok()?.join(PROGRESS_FILE)).ok()?;
+    let progress: UpdateProgress = serde_json::from_str(&text).ok()?;
+    (progress.schema == 1 && progress.request_id == request_id).then_some(progress)
+}
+
+fn valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= 128
+        && request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
 
 type Handle = *mut c_void;
 
@@ -113,6 +210,16 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn http_get(host: &str, path: &str, headers: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+    http_get_with_progress(host, path, headers, max_bytes, |_, _| {})
+}
+
+fn http_get_with_progress<F: FnMut(u64, Option<u64>)>(
+    host: &str,
+    path: &str,
+    headers: &str,
+    max_bytes: usize,
+    mut progress: F,
+) -> std::result::Result<Vec<u8>, String> {
     let agent = wide("RAMDisk-Updater/1.0");
     let session = HttpHandle(unsafe {
         WinHttpOpen(agent.as_ptr(), 4, ptr::null(), ptr::null(), 0)
@@ -195,8 +302,26 @@ fn http_get(host: &str, path: &str, headers: &str, max_bytes: usize) -> std::res
         };
         return Err(format!("GitHub returned HTTP {status}{hint}"));
     }
+    let mut content_length = 0u64;
+    let mut content_length_size = std::mem::size_of::<u64>() as u32;
+    let total = if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            2 | 0x2000_0000, // WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER
+            ptr::null(),
+            (&mut content_length as *mut u64).cast(),
+            &mut content_length_size,
+            ptr::null_mut(),
+        )
+    } != 0
+        && content_length > 0
+    {
+        Some(content_length)
+    } else {
+        None
+    };
     let mut result = Vec::new();
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = [0u8; 64 * 1024];
     loop {
         let mut read = 0u32;
         if unsafe {
@@ -217,6 +342,7 @@ fn http_get(host: &str, path: &str, headers: &str, max_bytes: usize) -> std::res
             return Err(format!("GitHub response exceeds {} MiB limit", max_bytes / (1024 * 1024)));
         }
         result.extend_from_slice(&buffer[..read as usize]);
+        progress(result.len() as u64, total);
     }
     Ok(result)
 }
@@ -364,9 +490,22 @@ pub fn check_latest(current: &str) -> std::result::Result<Option<String>, String
     select_update(&releases, &current)
 }
 
-fn download_release_executable(version: &str) -> std::result::Result<(Vec<u8>, String), String> {
+fn download_release_executable(
+    version: &str,
+    mut progress: Option<&mut ProgressWriter>,
+) -> std::result::Result<(Vec<u8>, String), String> {
+    let report = |progress: &mut Option<&mut ProgressWriter>, phase, percent, message| {
+        if let Some(writer) = progress.as_deref_mut() {
+            writer
+                .set(phase, percent, message)
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(())
+        }
+    };
     parse_version(version).ok_or_else(|| format!("Invalid release version: {version}"))?;
     let headers = "Accept: */*\r\nUser-Agent: RAMDisk\r\n";
+    report(&mut progress, UpdatePhase::Downloading, 4, "Fetching update checksum...")?;
     let sha_body = http_get(
         DOWNLOAD_HOST,
         &download_url(version, ASSET_SHA256),
@@ -375,12 +514,32 @@ fn download_release_executable(version: &str) -> std::result::Result<(Vec<u8>, S
     )?;
     let sha_text = String::from_utf8(sha_body).map_err(|_| "SHA-256 file is not UTF-8".to_string())?;
     let expected = parse_sha256_file(&sha_text, ASSET_EXE)?;
-    let bytes = http_get(
-        DOWNLOAD_HOST,
-        &download_url(version, ASSET_EXE),
-        headers,
-        MAX_EXE_BYTES,
-    )?;
+    report(&mut progress, UpdatePhase::Downloading, 6, "Downloading update...")?;
+    let mut last_percent = 6u8;
+    let bytes = {
+        let bytes = http_get_with_progress(
+            DOWNLOAD_HOST,
+            &download_url(version, ASSET_EXE),
+            headers,
+            MAX_EXE_BYTES,
+            |received, total| {
+                if let Some(writer) = progress.as_deref_mut() {
+                    let percent = total
+                        .filter(|total| *total > 0)
+                        .map(|total| {
+                            (6 + (received as u128 * 40 / total as u128).min(40) as u8).min(46)
+                        })
+                        .unwrap_or(20);
+                    if percent > last_percent {
+                        last_percent = percent;
+                        let _ = writer.set(UpdatePhase::Downloading, percent, "Downloading update...");
+                    }
+                }
+            },
+        )?;
+        bytes
+    };
+    report(&mut progress, UpdatePhase::Verifying, 48, "Verifying update checksum...")?;
     let actual = dependencies::sha256(&bytes).map_err(|error| error.to_string())?;
     if actual != expected {
         return Err(format!("Downloaded update SHA-256 {actual} does not match {expected}"));
@@ -521,13 +680,19 @@ fn stage_pending(
     version: &str,
     current: &str,
     app_dir: &Path,
+    mut progress: Option<&mut ProgressWriter>,
 ) -> std::result::Result<PendingUpdate, String> {
     let candidate = parse_version(version).ok_or_else(|| format!("Invalid update version: {version}"))?;
     let current_version = parse_version(current).ok_or_else(|| format!("Invalid current version: {current}"))?;
     if candidate.order(&current_version) != Ordering::Greater {
         return Err(format!("Update version {version} is not newer than {current}"));
     }
-    let (bytes, sha256) = download_release_executable(version)?;
+    let (bytes, sha256) = download_release_executable(version, progress.as_deref_mut())?;
+    if let Some(writer) = progress.as_deref_mut() {
+        writer
+            .set(UpdatePhase::Preparing, 50, "Saving update package...")
+            .map_err(|error| error.to_string())?;
+    }
     let dir = update_dir_write().map_err(|error| error.to_string())?;
     runtime::write_protected_file(&dir.join(PENDING_EXE), &bytes).map_err(|error| error.to_string())?;
     let pending = PendingUpdate {
@@ -582,7 +747,7 @@ impl UpdateLock {
             if Instant::now() >= deadline {
                 return None;
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(25));
         }
     }
 }
@@ -630,7 +795,7 @@ fn wait_for_replaceable(path: &Path, timeout: Duration) -> std::result::Result<(
         if Instant::now() >= deadline {
             return Err(format!("File is still in use: {}", path.display()));
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -643,7 +808,7 @@ fn stage_from_latest(current: &str, app_dir: &Path) -> std::result::Result<Strin
     }
     match check_latest(current)? {
         Some(version) => {
-            let pending = stage_pending(&version, current, app_dir)?;
+            let pending = stage_pending(&version, current, app_dir, None)?;
             Ok(format!("staged {}", pending.version))
         }
         None => Ok("up to date".into()),
@@ -683,6 +848,8 @@ fn spawn_install_worker(
     sid: Option<&str>,
     relaunch_gui: bool,
     wait_pids: &[u32],
+    swap_pid: Option<u32>,
+    request_id: Option<&str>,
 ) -> std::result::Result<(), String> {
     let dir = update_dir_read().map_err(|error| error.to_string())?;
     let worker = dir.join(PENDING_EXE);
@@ -699,6 +866,12 @@ fn spawn_install_worker(
     }
     for pid in wait_pids {
         command.args(["--wait-pid", &pid.to_string()]);
+    }
+    if let Some(pid) = swap_pid {
+        command.args(["--swap-pid", &pid.to_string()]);
+    }
+    if let Some(request_id) = request_id {
+        command.args(["--request-id", request_id]);
     }
     command
         .stdin(Stdio::null())
@@ -778,6 +951,8 @@ pub fn before_service_start() -> bool {
         None,
         false,
         &[std::process::id()],
+        None,
+        None,
     ) {
         Ok(()) => {
             log(&format!(
@@ -797,11 +972,13 @@ pub fn before_service_start() -> bool {
 struct PrepareArgs {
     version: String,
     requester_pid: u32,
+    request_id: Option<String>,
 }
 
 fn parse_prepare_args(args: &[String]) -> std::result::Result<PrepareArgs, String> {
     let mut version = None;
     let mut requester_pid = None;
+    let mut request_id = None;
     let mut index = 0;
     while index < args.len() {
         let value = args
@@ -817,6 +994,12 @@ fn parse_prepare_args(args: &[String]) -> std::result::Result<PrepareArgs, Strin
             "--requester-pid" => {
                 requester_pid = Some(value.parse::<u32>().map_err(|_| "Invalid requester PID".to_string())?);
             }
+            "--request-id" => {
+                if !valid_request_id(value) {
+                    return Err("Invalid update request ID".into());
+                }
+                request_id = Some(value.clone());
+            }
             other => return Err(format!("Unknown update-prepare option: {other}")),
         }
         index += 2;
@@ -824,6 +1007,7 @@ fn parse_prepare_args(args: &[String]) -> std::result::Result<PrepareArgs, Strin
     Ok(PrepareArgs {
         version: version.ok_or("Missing --version")?,
         requester_pid: requester_pid.ok_or("Missing --requester-pid")?,
+        request_id,
     })
 }
 
@@ -837,16 +1021,28 @@ pub fn prepare_gui_update(args: &[String]) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let _lock = UpdateLock::acquire_timeout(Duration::from_secs(15))
         .ok_or("Another RAMDisk update operation is still running")?;
-    let pending = stage_pending(&parsed.version, current, &app_dir)
-        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
-    spawn_install_worker(
+    let mut progress = ProgressWriter::new(parsed.request_id.as_deref(), &parsed.version)?;
+    progress.set(UpdatePhase::Preparing, 2, "Preparing update...")?;
+    let pending = match stage_pending(&parsed.version, current, &app_dir, Some(&mut progress)) {
+        Ok(pending) => pending,
+        Err(error) => {
+            progress.fail(&error);
+            return Err(error.into());
+        }
+    };
+    progress.set(UpdatePhase::Preparing, 54, "Launching update worker...")?;
+    if let Err(error) = spawn_install_worker(
         "gui",
         &app_dir,
         Some(&sid),
         true,
-        &[std::process::id(), parsed.requester_pid],
-    )
-    .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+        &[std::process::id()],
+        Some(parsed.requester_pid),
+        parsed.request_id.as_deref(),
+    ) {
+        progress.fail(&error);
+        return Err(error.into());
+    }
     log(&format!(
         "GUI update worker launched for {}",
         pending.version
@@ -867,6 +1063,8 @@ struct InstallArgs {
     sid: Option<String>,
     relaunch_gui: bool,
     wait_pids: Vec<u32>,
+    swap_pid: Option<u32>,
+    request_id: Option<String>,
 }
 
 fn parse_install_args(args: &[String]) -> std::result::Result<InstallArgs, String> {
@@ -875,6 +1073,8 @@ fn parse_install_args(args: &[String]) -> std::result::Result<InstallArgs, Strin
     let mut sid = None;
     let mut relaunch_gui = false;
     let mut wait_pids = Vec::new();
+    let mut swap_pid = None;
+    let mut request_id = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -899,6 +1099,19 @@ fn parse_install_args(args: &[String]) -> std::result::Result<InstallArgs, Strin
                     "--wait-pid" => {
                         wait_pids.push(value.parse::<u32>().map_err(|_| "Invalid wait PID".to_string())?);
                     }
+                    "--swap-pid" => {
+                        let pid = value.parse::<u32>().map_err(|_| "Invalid swap PID".to_string())?;
+                        if pid == 0 {
+                            return Err("Invalid swap PID".into());
+                        }
+                        swap_pid = Some(pid);
+                    }
+                    "--request-id" => {
+                        if !valid_request_id(value) {
+                            return Err("Invalid update request ID".into());
+                        }
+                        request_id = Some(value.clone());
+                    }
                     other => return Err(format!("Unknown update-install option: {other}")),
                 }
                 index += 2;
@@ -911,12 +1124,19 @@ fn parse_install_args(args: &[String]) -> std::result::Result<InstallArgs, Strin
         sid,
         relaunch_gui,
         wait_pids,
+        swap_pid,
+        request_id,
     };
     if result.mode == InstallMode::Gui {
         let sid = result.sid.as_deref().ok_or("Missing --sid for GUI update")?;
         if !win::valid_sid(sid) || sid == "S-1-5-18" || !result.relaunch_gui {
             return Err("Invalid GUI update identity or relaunch option".into());
         }
+        if result.swap_pid.is_some() != result.request_id.is_some() {
+            return Err("GUI update swap PID and request ID must be provided together".into());
+        }
+    } else if result.swap_pid.is_some() || result.request_id.is_some() {
+        return Err("Before-service updates cannot swap a GUI process".into());
     }
     if !result.app_dir.is_absolute() {
         return Err("Update application directory must be absolute".into());
@@ -941,6 +1161,21 @@ fn restore_old_files(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+fn process_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    wait == 0x0000_0102 // WAIT_TIMEOUT
 }
 
 fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
@@ -968,6 +1203,11 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
     let root_exe = runtime::controller_exe_for(&app_dir);
     let runtime_dir = runtime::runtime_dir_for(&app_dir);
     let runtime_exists = runtime_dir.try_exists().map_err(|error| error.to_string())?;
+    let mut progress = ProgressWriter::new(args.request_id.as_deref(), &pending.version)
+        .map_err(|error| error.to_string())?;
+    progress
+        .set(UpdatePhase::Verifying, 56, "Validating update package...")
+        .map_err(|error| error.to_string())?;
     runtime::prepare_app_dir(&app_dir, &root_exe).map_err(|error| error.to_string())?;
     if runtime_exists {
         runtime::validate_runtime_dir(&app_dir).map_err(|error| error.to_string())?;
@@ -996,6 +1236,9 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
         return Err("Staged update version is not newer".into());
     }
     let dir = update_dir_write().map_err(|error| error.to_string())?;
+    progress
+        .set(UpdatePhase::BackingUp, 64, "Backing up current version...")
+        .map_err(|error| error.to_string())?;
     let old_root = fs::read(&root_exe).map_err(|error| error.to_string())?;
     let old_runtime = if runtime_exists {
         Some(fs::read(runtime_dir.join("ramdisk.exe")).map_err(|error| error.to_string())?)
@@ -1020,27 +1263,49 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
     let config = settings::load().map_err(|error| error.to_string())?;
     let had_install_tasks = tasks::install_tasks_exist().map_err(|error| error.to_string())?;
     let was_mounted = Path::new(&config.root()).try_exists().unwrap_or(false);
+    let preserve_tasks = args.mode == InstallMode::Gui && had_install_tasks;
     let mut removed_tasks = false;
     match args.mode {
         InstallMode::Gui => {
             if had_install_tasks || was_mounted {
-                tasks::stop_and_remove_restoring(&config).map_err(|error| error.to_string())?;
-                removed_tasks = true;
+                progress
+                    .set(UpdatePhase::Stopping, 74, "Stopping RAM disk tasks...")
+                    .map_err(|error| error.to_string())?;
+                if preserve_tasks {
+                    if let Err(error) = tasks::stop_for_update(&config) {
+                        let _ = tasks::resume_tasks_after_update(was_mounted);
+                        return Err(error.to_string());
+                    }
+                } else {
+                    tasks::stop_and_remove_restoring(&config).map_err(|error| error.to_string())?;
+                    removed_tasks = true;
+                }
             }
         }
         InstallMode::BeforeService => {
             tasks::end_watchdog_for_update();
         }
     }
-    wait_for_replaceable(&root_exe, Duration::from_secs(15))?;
-    if runtime_exists {
-        wait_for_replaceable(&runtime_dir.join("ramdisk.exe"), Duration::from_secs(15))?;
+    if let Some(pid) = args.swap_pid {
+        progress
+            .set(
+                UpdatePhase::Restarting,
+                86,
+                "Installing update and restarting RAMDisk...",
+            )
+            .map_err(|error| error.to_string())?;
+        wait_for_pid(pid, Duration::from_secs(120))?;
     }
-    let applied = (|| -> Result<()> {
-        runtime::write_protected_file(&root_exe, &new_bytes)?;
+    let _ = progress.set(UpdatePhase::Installing, 92, "Installing update...");
+    let applied = (|| -> std::result::Result<(), String> {
+        wait_for_replaceable(&root_exe, Duration::from_secs(15))?;
         if runtime_exists {
-            runtime::write_runtime_exe(&app_dir, &new_bytes)?;
-            runtime::write_runtime_manifest(&app_dir)?;
+            wait_for_replaceable(&runtime_dir.join("ramdisk.exe"), Duration::from_secs(15))?;
+        }
+        runtime::write_protected_file(&root_exe, &new_bytes).map_err(|error| error.to_string())?;
+        if runtime_exists {
+            runtime::write_runtime_exe(&app_dir, &new_bytes).map_err(|error| error.to_string())?;
+            runtime::write_runtime_manifest(&app_dir).map_err(|error| error.to_string())?;
         }
         Ok(())
     })();
@@ -1052,7 +1317,9 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
             old_runtime.as_deref(),
             old_manifest.as_deref(),
         );
-        if removed_tasks {
+        if preserve_tasks {
+            let _ = tasks::resume_tasks_after_update(was_mounted);
+        } else if removed_tasks {
             let _ = tasks::register_tasks(&config);
             if was_mounted {
                 let _ = tasks::start();
@@ -1068,8 +1335,8 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
     clear_pending();
     match args.mode {
         InstallMode::Gui => {
-            if had_install_tasks {
-                if let Err(error) = tasks::register_tasks(&config) {
+            if preserve_tasks {
+                if let Err(error) = tasks::resume_tasks_after_update(was_mounted) {
                     let rollback = restore_old_files(
                         &root_exe,
                         &runtime_dir,
@@ -1077,18 +1344,37 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
                         old_runtime.as_deref(),
                         old_manifest.as_deref(),
                     );
-                    let old_tasks = tasks::register_tasks(&config);
-                    if was_mounted && old_tasks.is_ok() {
-                        let _ = tasks::start();
-                    }
+                    let old_tasks = tasks::resume_tasks_after_update(was_mounted);
                     return Err(format!(
-                        "Could not register updated tasks: {error}; rollback: {rollback:?}; old tasks: {old_tasks:?}"
+                        "Could not restore updated tasks: {error}; rollback: {rollback:?}; old tasks: {old_tasks:?}"
                     ));
                 }
-            }
-            if was_mounted {
-                if let Err(error) = tasks::start() {
-                    log(&format!("Updated tasks did not start automatically: {error}"));
+                if let Err(error) = tasks::ensure_update_task_for(&app_dir) {
+                    log(&format!("Could not ensure the daily update task: {error}"));
+                }
+            } else {
+                if had_install_tasks {
+                    if let Err(error) = tasks::register_tasks(&config) {
+                        let rollback = restore_old_files(
+                            &root_exe,
+                            &runtime_dir,
+                            &old_root,
+                            old_runtime.as_deref(),
+                            old_manifest.as_deref(),
+                        );
+                        let old_tasks = tasks::register_tasks(&config);
+                        if was_mounted && old_tasks.is_ok() {
+                            let _ = tasks::start();
+                        }
+                        return Err(format!(
+                            "Could not register updated tasks: {error}; rollback: {rollback:?}; old tasks: {old_tasks:?}"
+                        ));
+                    }
+                }
+                if was_mounted {
+                    if let Err(error) = tasks::start() {
+                        log(&format!("Updated tasks did not start automatically: {error}"));
+                    }
                 }
             }
             if let Some(sid) = args.sid.as_deref() {
@@ -1100,6 +1386,7 @@ fn run_install_worker(args: &InstallArgs) -> std::result::Result<(), String> {
                     );
                 }
             }
+            let _ = progress.set(UpdatePhase::Complete, 100, "Update installed.");
         }
         InstallMode::BeforeService => {
             let _ = write_state(&UpdateState {
@@ -1124,19 +1411,32 @@ pub fn install_update_worker(args: &[String]) -> Result<()> {
     let fallback_dir = parsed.app_dir.clone();
     let fallback_sid = parsed.sid.clone();
     let fallback_mode = parsed.mode;
+    let fallback_swap_pid = parsed.swap_pid;
+    let fallback_request_id = parsed.request_id.clone();
     match run_install_worker(&parsed) {
         Ok(()) => Ok(()),
         Err(error) => {
             log(&format!("Update worker failed: {error}"));
             clear_pending();
+            if let Some(request_id) = fallback_request_id.as_deref() {
+                if let Ok(mut progress) =
+                    ProgressWriter::new(Some(request_id), env!("CARGO_PKG_VERSION"))
+                {
+                    progress.fail(&error);
+                }
+            }
             if fallback_mode == InstallMode::Gui {
                 if let Some(sid) = fallback_sid.as_deref() {
-                    win::message_box(
-                        "RAMDisk update failed",
-                        &format!("RAMDisk could not update: {error}\n\nStarting the previous version."),
-                    );
-                    if let Err(launch_error) = tasks::launch_gui_as_user(&fallback_dir, sid) {
-                        log(&format!("Could not reopen RAMDisk after failure: {launch_error}"));
+                    if fallback_swap_pid.is_some_and(process_running) {
+                        // The still-open GUI reads the failed progress and unlocks itself.
+                    } else {
+                        win::message_box(
+                            "RAMDisk update failed",
+                            &format!("RAMDisk could not update: {error}\n\nStarting the previous version."),
+                        );
+                        if let Err(launch_error) = tasks::launch_gui_as_user(&fallback_dir, sid) {
+                            log(&format!("Could not reopen RAMDisk after failure: {launch_error}"));
+                        }
                     }
                 }
             } else {
@@ -1245,8 +1545,33 @@ mod tests {
     fn parses_update_helper_and_worker_arguments() {
         assert_eq!(
             parse_prepare_args(&["--version".into(), "2026.12.13".into(), "--requester-pid".into(), "42".into()]).unwrap(),
-            PrepareArgs { version: "2026.12.13".into(), requester_pid: 42 }
+            PrepareArgs { version: "2026.12.13".into(), requester_pid: 42, request_id: None }
         );
+        assert_eq!(
+            parse_prepare_args(&[
+                "--version".into(),
+                "2026.12.13".into(),
+                "--requester-pid".into(),
+                "42".into(),
+                "--request-id".into(),
+                "123-456".into(),
+            ])
+            .unwrap(),
+            PrepareArgs {
+                version: "2026.12.13".into(),
+                requester_pid: 42,
+                request_id: Some("123-456".into()),
+            }
+        );
+        assert!(parse_prepare_args(&[
+            "--version".into(),
+            "2026.12.13".into(),
+            "--requester-pid".into(),
+            "42".into(),
+            "--request-id".into(),
+            "bad id".into(),
+        ])
+        .is_err());
         assert!(parse_prepare_args(&["--version".into(), "bad".into(), "--requester-pid".into(), "42".into()]).is_err());
         let args = parse_install_args(&[
             "--mode".into(),
@@ -1265,6 +1590,38 @@ mod tests {
         assert_eq!(args.mode, InstallMode::Gui);
         assert!(args.relaunch_gui);
         assert_eq!(args.wait_pids, vec![10, 11]);
+        assert_eq!(args.swap_pid, None);
+        assert_eq!(args.request_id, None);
+        let progress_args = parse_install_args(&[
+            "--mode".into(),
+            "gui".into(),
+            "--app-dir".into(),
+            r"C:\Program Files\RAMDisk".into(),
+            "--sid".into(),
+            "S-1-5-21-1".into(),
+            "--relaunch-gui".into(),
+            "--wait-pid".into(),
+            "10".into(),
+            "--swap-pid".into(),
+            "11".into(),
+            "--request-id".into(),
+            "123-456".into(),
+        ])
+        .unwrap();
+        assert_eq!(progress_args.swap_pid, Some(11));
+        assert_eq!(progress_args.request_id.as_deref(), Some("123-456"));
+        assert!(parse_install_args(&[
+            "--mode".into(),
+            "gui".into(),
+            "--app-dir".into(),
+            r"C:\Program Files\RAMDisk".into(),
+            "--sid".into(),
+            "S-1-5-21-1".into(),
+            "--relaunch-gui".into(),
+            "--swap-pid".into(),
+            "11".into(),
+        ])
+        .is_err());
         assert!(parse_install_args(&[
             "--mode".into(),
             "gui".into(),

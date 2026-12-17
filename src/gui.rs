@@ -16,7 +16,7 @@ use std::{
         Arc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x11);
@@ -194,6 +194,10 @@ pub struct App {
     update_attempts: u8,
     update_rx: Option<Receiver<std::result::Result<Option<String>, String>>>,
     close_for_update: bool,
+    update_close_at: Option<Instant>,
+    updating: bool,
+    update_request_id: Option<String>,
+    update_progress: Option<crate::update::UpdateProgress>,
 }
 
 impl App {
@@ -238,6 +242,10 @@ impl App {
             update_attempts: 0,
             update_rx: None,
             close_for_update: false,
+            update_close_at: None,
+            updating: false,
+            update_request_id: None,
+            update_progress: None,
         };
         app.refresh_async();
         app.check_dependencies_async();
@@ -246,7 +254,10 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.status_rx.is_some() || self.deps_rx.is_some() || self.job.is_some()
+        self.status_rx.is_some()
+            || self.deps_rx.is_some()
+            || self.job.is_some()
+            || self.updating
     }
 
     fn spawn_job(&mut self, kind: JobKind, work: impl FnOnce() -> Notice + Send + 'static) {
@@ -338,20 +349,31 @@ impl App {
     }
 
     fn start_update(&mut self, version: String) {
-        if self.job.is_some() {
+        if self.job.is_some() || self.updating {
             return;
         }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let request_id = format!("{}-{nonce}", std::process::id());
+        self.updating = true;
+        self.update_close_at = None;
+        self.update_progress = None;
+        self.update_request_id = Some(request_id.clone());
         let arguments = vec![
             "update-prepare".to_string(),
             "--version".to_string(),
             version,
             "--requester-pid".to_string(),
             std::process::id().to_string(),
+            "--request-id".to_string(),
+            request_id,
         ];
         self.spawn_job(JobKind::UpdatePrepare, move || {
             let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
             match win::run_elevated(&refs) {
-                Ok(()) => Notice::success("Update prepared. Closing RAMDisk to install it..."),
+                Ok(()) => Notice::success("Update worker started."),
                 Err(error) => Notice::error(error.to_string()),
             }
         });
@@ -390,7 +412,7 @@ impl App {
                     );
                     ui.label(
                         RichText::new(
-                            "Update now closes the window, stops RAM disk tasks safely, installs the checksum-verified release, restarts tasks if they were running, and reopens the app.",
+                            "Update now locks the app, shows progress while verifying and installing the checksum-verified release, stops RAM disk tasks safely, restarts tasks if they were running, and reopens the app.",
                         )
                         .size(12.0)
                         .color(MUTED),
@@ -619,31 +641,71 @@ impl App {
         });
         if let Some((kind, outcome)) = job_result {
             self.job = None;
-            let close_for_update = kind == JobKind::UpdatePrepare
-                && outcome
+            if kind == JobKind::UpdatePrepare {
+                let succeeded = outcome
                     .as_ref()
                     .is_some_and(|notice| notice.kind == NoticeKind::Success);
-            self.notice = Some(outcome.unwrap_or_else(|| {
-                Notice::error(format!("{} stopped unexpectedly.", kind.name()))
-            }));
-            if close_for_update {
-                self.close_for_update = true;
-            }
-            match kind {
-                JobKind::Start | JobKind::Stop => self.refresh_async(),
-                JobKind::Install => {
-                    if let Ok(path) = tasks::managed_backend() {
-                        self.backend = path.to_string_lossy().into_owned();
+                if !succeeded && self.updating {
+                    self.updating = false;
+                    self.update_request_id = None;
+                    self.update_progress = None;
+                    self.notice = Some(outcome.unwrap_or_else(|| {
+                        Notice::error(format!("{} stopped unexpectedly.", kind.name()))
+                    }));
+                }
+            } else {
+                self.notice = Some(outcome.unwrap_or_else(|| {
+                    Notice::error(format!("{} stopped unexpectedly.", kind.name()))
+                }));
+                match kind {
+                    JobKind::Start | JobKind::Stop => self.refresh_async(),
+                    JobKind::Install => {
+                        if let Ok(path) = tasks::managed_backend() {
+                            self.backend = path.to_string_lossy().into_owned();
+                        }
+                        self.check_dependencies_async();
+                        self.sync_from_disk();
                     }
-                    self.check_dependencies_async();
-                    self.sync_from_disk();
+                    JobKind::Uninstall | JobKind::Apply => self.sync_from_disk(),
+                    JobKind::WinFspInstall | JobKind::WinFspUninstall => {
+                        self.check_dependencies_async();
+                    }
+                    JobKind::UpdatePrepare => unreachable!(),
                 }
-                JobKind::Uninstall | JobKind::Apply => self.sync_from_disk(),
-                JobKind::WinFspInstall | JobKind::WinFspUninstall => {
-                    self.check_dependencies_async();
-                }
-                JobKind::UpdatePrepare => {}
             }
+        }
+
+        if self.updating && !self.close_for_update {
+            let request_id = self.update_request_id.clone();
+            if let Some(request_id) = request_id.as_deref() {
+                if let Some(progress) = crate::update::read_progress(request_id) {
+                    match progress.phase {
+                        crate::update::UpdatePhase::Failed => {
+                            let message = progress
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| progress.message.clone());
+                            self.updating = false;
+                            self.update_close_at = None;
+                            self.update_request_id = None;
+                            self.update_progress = None;
+                            self.notice = Some(Notice::error(message));
+                        }
+                        crate::update::UpdatePhase::Restarting => {
+                            self.update_progress = Some(progress);
+                            self.update_close_at
+                                .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
+                        }
+                        _ => self.update_progress = Some(progress),
+                    }
+                }
+            }
+        }
+        if self
+            .update_close_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.close_for_update = true;
         }
     }
 
@@ -2107,6 +2169,62 @@ impl App {
             Page::Setup => self.setup(ui),
         }
     }
+
+    fn update_modal(&self, ctx: &egui::Context) {
+        if !self.updating {
+            return;
+        }
+        let progress = self.update_progress.as_ref();
+        let percent = progress
+            .map(|progress| progress.percent.min(100) as f32 / 100.0)
+            .unwrap_or(0.0);
+        let title = match progress {
+            Some(progress) => format!("Updating RAMDisk to v{}", progress.version),
+            None => "Updating RAMDisk".into(),
+        };
+        let message = progress
+            .map(|progress| progress.message.as_str())
+            .unwrap_or("Waiting for administrator approval and preparing update...");
+        egui::Modal::new(egui::Id::unique("update-progress"))
+            .backdrop_color(Color32::from_black_alpha(190))
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(RichText::new(title).size(18.0).strong().color(TEXT));
+                ui.add_space(10.0);
+                ui.label(RichText::new(message).size(13.0).color(ACCENT));
+                ui.add_space(12.0);
+                ui.add(
+                    egui::ProgressBar::new(percent)
+                        .desired_height(18.0)
+                        .show_percentage(),
+                );
+                ui.add_space(10.0);
+                if progress.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Waiting for the elevated updater...")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                }
+                ui.label(
+                    RichText::new(
+                        "All controls are locked while the update runs. RAMDisk will reopen automatically.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            });
+    }
 }
 
 impl eframe::App for App {
@@ -2126,6 +2244,8 @@ impl eframe::App for App {
         }
         if self.close_for_update {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.update_close_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         egui::Panel::left("sidebar")
             .exact_size(232.0)
@@ -2152,6 +2272,7 @@ impl eframe::App for App {
                     });
             });
         self.confirm_modal(&ctx);
+        self.update_modal(&ctx);
     }
 }
 

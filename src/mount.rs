@@ -58,7 +58,7 @@ pub fn run(sid: &str) -> Result<()> {
             );
         }
         let error = format!(
-            "Cannot mount {} before folder restore completes; backup preserved: {}",
+            "Cannot mount {} before folder restore completes: {}",
             root,
             restore.errors.join("; ")
         );

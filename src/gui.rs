@@ -190,6 +190,7 @@ pub struct App {
     profiles_rx: Option<Receiver<crate::profiles::Profile>>,
     browser_setup: BrowserSetup,
     browser_states: Vec<crate::browser_cache::BrowserState>,
+    browser_states_error: Option<String>,
     update_check: UpdateCheck,
     update_attempts: u8,
     update_rx: Option<Receiver<std::result::Result<Option<String>, String>>>,
@@ -209,7 +210,11 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
         let saved = settings::load().unwrap_or_else(|_| Config::default());
-        let browser_states = crate::browser_cache::states(&saved).unwrap_or_default();
+        let (browser_states, browser_states_error) =
+            match crate::browser_cache::states(&saved) {
+                Ok(states) => (states, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             page: Page::Overview,
@@ -238,6 +243,7 @@ impl App {
             profiles_rx: None,
             browser_setup: BrowserSetup::Hidden,
             browser_states,
+            browser_states_error,
             update_check: UpdateCheck::Checking,
             update_attempts: 0,
             update_rx: None,
@@ -719,12 +725,23 @@ impl App {
                 self.notice = Some(Notice::error(format!("Could not read settings: {error}")));
             }
         }
-        self.refresh_browser_states();
+        let _ = self.refresh_browser_states();
         self.refresh_async();
     }
 
-    fn refresh_browser_states(&mut self) {
-        self.browser_states = crate::browser_cache::states(&self.saved).unwrap_or_default();
+    fn refresh_browser_states(&mut self) -> std::result::Result<(), String> {
+        match crate::browser_cache::states(&self.saved) {
+            Ok(states) => {
+                self.browser_states = states;
+                self.browser_states_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.browser_states.clear();
+                self.browser_states_error = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     fn dependencies_ready(&self) -> bool {
@@ -1475,6 +1492,7 @@ impl App {
         let mut reset_policies = false;
         let setup = self.browser_setup;
         let states = self.browser_states.clone();
+        let states_error = self.browser_states_error.clone();
         let cache_root = crate::browser_cache::cache_root(&self.saved);
         let mounted = self.mounted;
         card(ui, |ui| {
@@ -1546,9 +1564,11 @@ impl App {
                     if states.is_empty() {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Cannot read the current Chromium policy state.")
-                                .size(12.0)
-                                .color(ERROR),
+                            RichText::new(states_error.unwrap_or_else(|| {
+                                "Cannot read the current Chromium policy state.".into()
+                            }))
+                            .size(12.0)
+                            .color(ERROR),
                         );
                     }
                     for state in &states {
@@ -1569,7 +1589,7 @@ impl App {
                                     let (status, color) = if state.is_configured() {
                                         ("Configured", SUCCESS)
                                     } else if state.is_default() {
-                                        ("Default", MUTED)
+                                        ("Not set", MUTED)
                                     } else {
                                         ("Custom", WARNING)
                                     };
@@ -1581,33 +1601,45 @@ impl App {
                                         .size(11.5)
                                         .color(MUTED),
                                 );
+                                let (dir, dir_color) = match state.disk_cache_dir.as_deref() {
+                                    Some(dir) => (dir, TEXT),
+                                    None => ("not set", MUTED),
+                                };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "DiskCacheDir = {}",
-                                        state.expected_dir
-                                    ))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(TEXT),
+                                    RichText::new(format!("DiskCacheDir = {dir}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(dir_color),
                                 );
+                                let (size, size_color) = match state.disk_cache_size {
+                                    Some(size) => (
+                                        format!(
+                                            "{} ({})",
+                                            size,
+                                            crate::watchdog::format_bytes(u64::from(size))
+                                        ),
+                                        TEXT,
+                                    ),
+                                    None => ("not set".into(), MUTED),
+                                };
                                 ui.label(
-                                    RichText::new(format!(
-                                        "DiskCacheSize = {} (256 MB)",
-                                        crate::browser_cache::DISK_CACHE_SIZE_BYTES
-                                    ))
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(TEXT),
+                                    RichText::new(format!("DiskCacheSize = {size}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(size_color),
                                 );
-                                if !state.is_configured() && !state.is_default() {
+                                if !state.is_configured() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Current: {:?} / {:?}",
-                                            state.disk_cache_dir, state.disk_cache_size
+                                            "Apply sets DiskCacheDir = {} and DiskCacheSize = {} ({})",
+                                            state.expected_dir,
+                                            crate::browser_cache::DISK_CACHE_SIZE_BYTES,
+                                            crate::watchdog::format_bytes(u64::from(
+                                                crate::browser_cache::DISK_CACHE_SIZE_BYTES
+                                            ))
                                         ))
-                                        .monospace()
                                         .size(11.0)
-                                        .color(WARNING),
+                                        .color(MUTED),
                                     );
                                 }
                             });
@@ -1647,30 +1679,78 @@ impl App {
             } else {
                 BrowserSetup::Chromium
             };
+            if self.browser_setup == BrowserSetup::Chromium {
+                let _ = self.refresh_browser_states();
+            }
         }
         if apply_policies {
-            self.notice = Some(match crate::browser_cache::apply_chromium_policies(&self.saved) {
-                Ok(result) if result.mounted => Notice::success(format!(
-                    "Chromium policies applied for {} browsers; cache folders created under {cache_root}.",
-                    result.browsers
-                )),
-                Ok(result) => Notice::success(format!(
-                    "Chromium policies applied for {} browsers. RAM disk is not mounted, so cache folders were not created yet.",
-                    result.browsers
-                )),
+            let result = crate::browser_cache::apply_chromium_policies(&self.saved);
+            let reloaded = self.refresh_browser_states();
+            self.notice = Some(match result {
                 Err(error) => Notice::error(error),
+                Ok(result) => match reloaded {
+                    Err(error) => Notice::error(format!(
+                        "Chromium policies were written, but reloading the current state failed: {error}"
+                    )),
+                    Ok(()) => {
+                        let missing: Vec<&str> = self
+                            .browser_states
+                            .iter()
+                            .filter(|state| !state.is_configured())
+                            .map(|state| state.name)
+                            .collect();
+                        if missing.is_empty() {
+                            Notice::success(if result.mounted {
+                                format!(
+                                    "Verified Chromium policies for {} browsers; cache folders created under {cache_root}.",
+                                    result.browsers
+                                )
+                            } else {
+                                format!(
+                                    "Verified Chromium policies for {} browsers. RAM disk is not mounted, so cache folders were not created yet.",
+                                    result.browsers
+                                )
+                            })
+                        } else {
+                            Notice::error(format!(
+                                "Chromium policies were written, but verification failed for: {}.",
+                                missing.join(", ")
+                            ))
+                        }
+                    }
+                },
             });
-            self.refresh_browser_states();
         }
         if reset_policies {
-            self.notice = Some(match crate::browser_cache::reset_chromium_policies() {
-                Ok(result) => Notice::success(format!(
-                    "Chromium policy values reset to defaults ({} values removed across {} browsers).",
-                    result.values_removed, result.browsers
-                )),
+            let result = crate::browser_cache::reset_chromium_policies();
+            let reloaded = self.refresh_browser_states();
+            self.notice = Some(match result {
                 Err(error) => Notice::error(error),
+                Ok(result) => match reloaded {
+                    Err(error) => Notice::error(format!(
+                        "Chromium policy values were removed, but reloading the current state failed: {error}"
+                    )),
+                    Ok(()) => {
+                        let remaining: Vec<&str> = self
+                            .browser_states
+                            .iter()
+                            .filter(|state| !state.is_default())
+                            .map(|state| state.name)
+                            .collect();
+                        if remaining.is_empty() {
+                            Notice::success(format!(
+                                "Verified Chromium policy values reset to defaults ({} values removed across {} browsers).",
+                                result.values_removed, result.browsers
+                            ))
+                        } else {
+                            Notice::error(format!(
+                                "Chromium policy values were removed, but policy values remain for: {}.",
+                                remaining.join(", ")
+                            ))
+                        }
+                    }
+                },
             });
-            self.refresh_browser_states();
         }
     }
 

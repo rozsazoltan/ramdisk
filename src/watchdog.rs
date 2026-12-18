@@ -1,55 +1,19 @@
 use ramdisk::config::{same_redirect_folder, Config};
 use crate::windows::{self as win, Result};
-use std::{env, fs::{self, OpenOptions}, io::Write, os::windows::{fs::MetadataExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{env, fs, io::Write, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{atomic::{AtomicBool, Ordering}, Mutex, MutexGuard}, thread, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 static SESSION_EXIT: AtomicBool = AtomicBool::new(false);
 static SESSION_CANCELED: AtomicBool = AtomicBool::new(false);
 static REDIRECT_LOCK: Mutex<()> = Mutex::new(());
+static LAST_REDIRECT_STATE: Mutex<Option<(Vec<String>, Vec<String>)>> = Mutex::new(None);
 fn local_dir() -> Result<PathBuf> { Ok(PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?)) }
 fn ssd_temp() -> Result<PathBuf> { let path = local_dir()?.join("Temp"); fs::create_dir_all(&path)?; Ok(path) }
-fn append_log_in(dir: &Path, message: &str) {
-    let _ = (|| -> Result<()> {
-        fs::create_dir_all(dir)?;
-        let dir_meta = fs::symlink_metadata(dir)?;
-        if dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !dir_meta.is_dir() {
-            return Err("Watchdog log directory is not a regular folder".into());
-        }
-        let file = dir.join("watchdog.log");
-        match fs::symlink_metadata(&file) {
-            Ok(meta)
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() =>
-            {
-                return Err("Watchdog log file is not a regular file".into());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        if fs::metadata(&file).map(|m| m.len() > 1024*1024).unwrap_or(false) {
-            let old = dir.join("watchdog.old.log"); let _ = fs::remove_file(&old); fs::rename(&file, old)?;
-        }
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        writeln!(OpenOptions::new().create(true).append(true).open(file)?, "{ts} {message}")?;
-        Ok(())
-    })();
-}
-pub(crate) fn log(message: &str) {
-    if let Ok(dir) = local_dir() {
-        append_log_in(&dir.join("RAMDisk"), message);
-    }
-}
-pub(crate) fn log_for_sid(sid: &str, message: &str) {
-    if let Ok(profile) = win::profile_dir_for_sid(sid) {
-        append_log_in(
-            &profile.join("AppData").join("Local").join("RAMDisk"),
-            message,
-        );
-        return;
-    }
-    log(message);
-}
+
+// Persistent watchdog logging is intentionally disabled to avoid constant SSD
+// writes. Failures remain visible through notifications and pending state.
+pub(crate) fn log(_message: &str) {}
+pub(crate) fn log_for_sid(_sid: &str, _message: &str) {}
 fn set_ram_temp(ram_temp: &str) -> Result<()> {
     let result = crate::user_temp::set_ram(ram_temp);
     win::broadcast_environment();
@@ -406,11 +370,11 @@ pub fn run() -> Result<()> {
             String::new()
         } else {
             format!(
-                "\n\nFolder restore failed. Close programs using the folders and check watchdog.log.\n{}",
+                "\n\nFolder restore failed. Close programs using the folders.\n{}",
                 redirect_fallback.errors.join("; ")
             )
         };
-        win::popup(fallback_config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP and watchdog.log.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
+        win::popup(fallback_config.fallback_text(&format!("RAM disk monitor failed. Check TEMP/TMP.\n\n{error}\n\n{outcome}{redirect_note}\nRestart affected apps to inherit current settings.")));
         thread::sleep(Duration::from_secs(10));
     }
     result
@@ -479,8 +443,16 @@ pub(crate) fn cancel_session_end() {
 }
 
 fn save_redirect_state(pending_folders: &[String], errors: &[String]) {
-    if let Err(error) = crate::redirect_state::save_current(pending_folders, errors) {
-        log(&format!("Cannot save redirect restore state: {error}"));
+    let state = (pending_folders.to_vec(), errors.to_vec());
+    if let Ok(last) = LAST_REDIRECT_STATE.lock() {
+        if last.as_ref() == Some(&state) {
+            return;
+        }
+    }
+    if crate::redirect_state::save_current(pending_folders, errors).is_ok() {
+        if let Ok(mut last) = LAST_REDIRECT_STATE.lock() {
+            *last = Some(state);
+        }
     }
 }
 
@@ -513,7 +485,7 @@ fn report_redirect_error(message: &str, last_log: &mut Option<Instant>, notified
         *notified = true;
         win::popup_with_title(
             "RAMDisk - Folder redirection",
-            format!("{message}\n\nClose programs using the folder. RAMDisk will keep retrying and log details to watchdog.log."),
+            format!("{message}\n\nClose programs using the folder. RAMDisk will keep retrying."),
         );
     }
 }
@@ -767,7 +739,7 @@ fn notify_capacity(
     win::popup_with_title(
         title,
         format!(
-            "RAM disk capacity warning: {}% threshold reached.\nCurrent usage: {}.\n{}{}\nClose applications using the drive or stop RAMDisk to discard its contents before the drive fills and stalls. Details were logged to watchdog.log.",
+            "RAM disk capacity warning: {}% threshold reached.\nCurrent usage: {}.\n{}{}\nClose applications using the drive or stop RAMDisk to discard its contents before the drive fills and stalls.",
             threshold,
             capacity_summary(space),
             memory_line,

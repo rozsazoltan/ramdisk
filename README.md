@@ -277,9 +277,10 @@ The extra fallback message is appended to fallback notifications.
 
 The user watchdog samples the mounted RAM disk capacity through its isolated probe
 and shows native notifications once when usage first reaches 90% and 95%
-(re-arming after usage drops below 85%). Warning and fallback notifications and
-`watchdog.log` include used/free capacity, system memory pressure, and the
-configured MBX folder redirects when present. On a failed probe, the fallback
+(re-arming after usage drops below 85%). Warning and fallback notifications
+include used/free capacity, system memory pressure, and the configured MBX
+folder redirects when present. The watchdog does not write `watchdog.log`;
+persistent writes are limited to necessary pending restore state. On a failed probe, the fallback
 message includes the last capacity sample so you can distinguish a full RAM disk
 from another filesystem stall. RAMDisk does not delete redirected caches
 automatically; stop the RAM disk or close programs using it to discard contents.
@@ -331,7 +332,7 @@ Check the two scheduled tasks, the configured temp folder write access and the s
 Get-ScheduledTask -TaskName 'RAMDisk*' | Select-Object TaskName, State
 [Environment]::GetEnvironmentVariable('TEMP', 'User')
 [Environment]::GetEnvironmentVariable('TMP', 'User')
-Get-Content "$env:LOCALAPPDATA\RAMDisk\watchdog.log" -Tail 30
+Get-Content "$env:LOCALAPPDATA\RAMDisk\redirect-state.json" -ErrorAction SilentlyContinue
 ```
 
 Verify fallback in a disposable Windows VM with no applications using the RAM

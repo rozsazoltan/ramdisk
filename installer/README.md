@@ -21,8 +21,10 @@ free for public repositories, so no self-hosted runner setup is needed.
 
 After merging the stack, open **Actions → Release Windows installer → Run
 workflow** on the default branch. The `channel` input selects the next UTC
-CalVer: `prerelease` (the default) creates `YYYY.M.PATCH-rc.1`, and `stable`
-creates `YYYY.M.PATCH`. Each run advances the patch number. The workflow tests
+CalVer. A `prerelease` run creates `YYYY.M.PATCH-rc.N`; consecutive prerelease
+runs for the same unreleased patch increment `N` (`-rc.1`, `-rc.2`, ...).
+A `stable` run advances to the next patch (`YYYY.M.PATCH`), after which a new
+prerelease starts at `-rc.1`. The workflow tests
 the CLI and builds the setup before it writes a release commit and tag. It
 publishes the installer and its SHA-256 file, marking the GitHub release as a
 prerelease only for `-rc.N` versions, along with `ramdisk-windows-x64.exe` and

@@ -67,8 +67,20 @@ try {
         if ($LASTEXITCODE -ne 0 -or $validPrerelease -ne '2026.12.2-rc.1') { throw "Prerelease tag validation failed: $validPrerelease" }
         & git -c core.editor=true tag -a v2026.12.2-rc.1 -m test
         if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
+        $secondPrerelease = & $script -Mode Prepare -Prerelease -UtcDate ([datetime]'2026-12-14T00:00:00Z')
+        if ($LASTEXITCODE -ne 0 -or $secondPrerelease -ne '2026.12.2-rc.2') { throw "Second prerelease result wrong: $secondPrerelease" }
+        & git -c core.editor=true tag -a v2026.12.2-rc.2 -m test
+        if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
+        $thirdPrerelease = & $script -Mode Prepare -Prerelease -UtcDate ([datetime]'2026-12-14T00:00:00Z')
+        if ($LASTEXITCODE -ne 0 -or $thirdPrerelease -ne '2026.12.2-rc.3') { throw "Third prerelease result wrong: $thirdPrerelease" }
+        & git -c core.editor=true tag -a v2026.12.2-rc.3 -m test
+        if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
         $stableAfterPrerelease = & $script -Mode Prepare -UtcDate ([datetime]'2026-12-15T00:00:00Z')
         if ($LASTEXITCODE -ne 0 -or $stableAfterPrerelease -ne '2026.12.3') { throw "Stable-after-prerelease result wrong: $stableAfterPrerelease" }
+        & git -c core.editor=true tag -a v2026.12.3 -m test
+        if ($LASTEXITCODE -ne 0) { throw 'git tag failed.' }
+        $prereleaseAfterStable = & $script -Mode Prepare -Prerelease -UtcDate ([datetime]'2026-12-15T00:00:00Z')
+        if ($LASTEXITCODE -ne 0 -or $prereleaseAfterStable -ne '2026.12.4-rc.1') { throw "Prerelease-after-stable result wrong: $prereleaseAfterStable" }
     } finally {
         Pop-Location
     }

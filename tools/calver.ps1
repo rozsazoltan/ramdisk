@@ -73,23 +73,42 @@ $year = $date.ToString('yyyy')
 $month = [int]$date.Month
 $prefix = "$year.$month."
 $maximum = -1
+$maximumRc = 0
+$maximumStable = $false
 $tags = & git tag --list "v$prefix*"
 if ($LASTEXITCODE -ne 0) { throw 'git tag --list failed.' }
 $existingPattern = "^v$([regex]::Escape($prefix))(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$"
 foreach ($existingTag in $tags) {
     $existingMatch = [regex]::Match($existingTag, $existingPattern)
     if ($existingMatch.Success) {
-        if ([int64]$existingMatch.Groups[1].Value -gt 65535 -or
-            ($existingMatch.Groups[2].Success -and [int64]$existingMatch.Groups[2].Value -gt 65535)) {
+        $rc = if ($existingMatch.Groups[2].Success) { [int64]$existingMatch.Groups[2].Value } else { [int64]0 }
+        if ([int64]$existingMatch.Groups[1].Value -gt 65535 -or $rc -gt 65535) {
             throw "Tag exceeds Windows version limit: $existingTag"
         }
         $patch = [int64]$existingMatch.Groups[1].Value
-        if ($patch -gt $maximum) { $maximum = $patch }
+        if ($patch -gt $maximum) {
+            $maximum = $patch
+            $maximumRc = $rc
+            $maximumStable = -not $existingMatch.Groups[2].Success
+        } elseif ($patch -eq $maximum) {
+            if ($existingMatch.Groups[2].Success) {
+                if ($rc -gt $maximumRc) { $maximumRc = $rc }
+            } else {
+                $maximumStable = $true
+            }
+        }
     }
 }
-$nextPatch = $maximum + 1
-if ($nextPatch -gt 65535) { throw "Next patch exceeds Windows version limit for $prefix" }
-$version = if ($Prerelease) { "$prefix$nextPatch-rc.1" } else { "$prefix$nextPatch" }
+if ($Prerelease -and $maximum -ge 0 -and -not $maximumStable -and $maximumRc -gt 0) {
+    $targetPatch = $maximum
+    $nextRc = $maximumRc + 1
+} else {
+    $targetPatch = $maximum + 1
+    $nextRc = 1
+}
+if ($targetPatch -gt 65535) { throw "Next patch exceeds Windows version limit for $prefix" }
+if ($nextRc -gt 65535) { throw "Next release candidate exceeds Windows version limit for $prefix$targetPatch" }
+$version = if ($Prerelease) { "$prefix$targetPatch-rc.$nextRc" } else { "$prefix$targetPatch" }
 $updatedManifest = [regex]::Replace($manifest, '(?m)^version = "[^"]+"(\r?)$', "version = `"$version`"`${1}")
 $updatedLock = [regex]::Replace($lock, '(?ms)(^\[\[package\]\]\s+name = "ramdisk"\s+version = ")[^"]+(")', "`${1}$version`$2")
 [IO.File]::WriteAllText($manifestPath, $updatedManifest)

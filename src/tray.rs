@@ -140,7 +140,7 @@ fn execute(action: Action) -> win::Result<()> {
     }
     if !gui::wait_for(&config, action == Action::Start) {
         return Err(
-            "RAMDisk did not reach the requested state. Check Overview and the watchdog log."
+            "RAMDisk did not reach the requested state. Check Overview and the watchdog status."
                 .into(),
         );
     }

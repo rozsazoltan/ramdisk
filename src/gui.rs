@@ -758,7 +758,7 @@ impl App {
                     )
                 } else {
                     Notice::error(
-                        "Start was requested, but the RAM disk did not become ready. Check dependencies and the watchdog log.",
+                        "Start was requested, but the RAM disk did not become ready. Check dependencies and the watchdog status.",
                     )
                 }
             }

@@ -4,9 +4,10 @@
 
 > [!WARNING]
 > RAMDisk is still in beta. Its version numbers use UTC CalVer: stable
-> releases use `YYYY.M.PATCH` and prereleases use `YYYY.M.PATCH-rc.N`. The
-> version format only marks prerelease status; neither CalVer nor the absence
-> of `-rc.N` means a release is stable or production-ready.
+> releases use `YYYY.M.PATCH` and prereleases use `YYYY.M.PATCH-rc.N`
+> (consecutive prereleases increment `N` for the same patch). The version
+> format only marks prerelease status; neither CalVer nor the absence of
+> `-rc.N` means a release is stable or production-ready.
 
 Experimental Windows application written in Rust with a lightweight egui
 desktop interface and a CLI. It uses Windows Task Scheduler, Win32 APIs and the

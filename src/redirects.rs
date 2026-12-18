@@ -603,7 +603,7 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
             }
             remove_junction(source)?;
             remove_legacy_backup(backup)?;
-            fs::create_dir(source).map_err(|error| {
+            fs::create_dir_all(source).map_err(|error| {
                 format!(
                     "Junction removed, but recreating {} failed: {error}",
                     source
@@ -613,7 +613,7 @@ fn restore_path(source: &str, target: &str, backup: &str) -> Result<(bool, bool)
         }
         SourceState::Missing => {
             remove_legacy_backup(backup)?;
-            fs::create_dir(source).map_err(|error| {
+            fs::create_dir_all(source).map_err(|error| {
                 format!("Cannot recreate {} on restore: {error}", source)
             })?;
             Ok((true, false))
@@ -949,6 +949,26 @@ mod tests {
         assert!(changed);
         assert!(source_dir.is_dir() && !is_reparse(&fs::symlink_metadata(&source_dir).unwrap()));
         assert_eq!(fs::read_dir(&source_dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_source_restore_recreates_missing_parent_folders() {
+        let root = scratch("missing-parent");
+        let source_dir = root.join("parent").join("nested").join("cache");
+        let target_dir = root.join("target");
+        let backup_dir = PathBuf::from(backup_path(&source_dir.to_string_lossy()).unwrap());
+        let config = Config {
+            redirect_folders: vec![source_dir.to_string_lossy().into_owned()],
+            ..Config::default()
+        };
+        assert!(!root.join("parent").exists());
+        let outcome = restore_all(&config);
+        assert!(outcome.is_ok(), "{:?}", outcome.errors);
+        assert!(source_dir.is_dir());
+        assert_eq!(fs::read_dir(&source_dir).unwrap().count(), 0);
+        assert!(!target_dir.exists());
+        assert!(!backup_dir.exists());
         let _ = fs::remove_dir_all(&root);
     }
 
